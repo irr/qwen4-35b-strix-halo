@@ -176,7 +176,7 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa307
     --include 'mmproj-BF16.gguf' --local-dir ~/models/qwen4
 ```
 
-gufo loads `mmproj-BF16.gguf` automatically when it sits next to `MODEL`, or pass `MMPROJ=/path/to/mmproj-BF16.gguf ./run.sh`. Pictures go in the usual OpenAI `image_url` format.
+gufo loads `mmproj-BF16.gguf` automatically when it sits next to `MODEL`, or pass `MMPROJ=/path/to/mmproj-BF16.gguf ./run.sh`. Pictures go in the usual OpenAI `image_url` format. In a quick check on the patched build with DFlash2, it passed 3 of 3 synthetic tests (OCR, shape/color counting at 640x480 in 0.35 s TTFT, and reading a 1280x720 bar chart in 1.16 s TTFT, decoding at 114-129 tok/s).
 
 ## Output quality
 
@@ -221,7 +221,7 @@ everything else unchanged.
 
 ## Limits
 
-- One machine, one model file and the `balanced` power profile. Vision (`mmproj-BF16.gguf`) is wired up in `run.sh` and untouched by the patches, but was not measured here.
+- One machine, one model file and the `balanced` power profile. Vision (`mmproj-BF16.gguf`) was only smoke-tested (3 images), not benchmarked across resolutions.
 - `SPEC=mtp` and `SPEC=off` are passed through to gufo but were not measured here.
 - Made against gufo commit `c4724bfc` of 4 Dec 2026. Expect to redo the patch when gufo changes these files.
 
