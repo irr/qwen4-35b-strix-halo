@@ -53,6 +53,7 @@ Thinking is on by default; `"chat_template_kwargs": {"enable_thinking": false}` 
 | `MODEL` | (required) | the model GGUF: the I4R128 file from step 3, or an unconverted GGUF (the first file if split) |
 | `DRAFT` | (required for `dflash2`) | the drafter GGUF from step 4 |
 | `SPEC` | `dflash2` | how tokens are drafted: `dflash2`, `mtp` (with `MTP` set to an MTP draft GGUF) or `off` |
+| `MMPROJ` | (auto) | optional vision projector (`mmproj-BF16.gguf`, [details](#optional-images)); auto-loaded if placed next to `MODEL` |
 | `PORT` / `BIND` | `8000` / `127.0.0.1` | where the OpenAI-compatible API listens. There is no API key, so only bind to `0.0.0.0` on a trusted network |
 | `SESSIONS` | `4` | requests served at once; more wait in a queue |
 | `LEN` | `262144` | context for each request; the model's native limit is `1048576` (1M), e.g. `LEN=1048576 SESSIONS=1 ./run.sh` (untested past 200k) |
@@ -166,6 +167,17 @@ something else after the same files. In the multi-user test every user's prompt 
 instant. Each run started with a throwaway request. `tools/bench_ctx.py` and `tools/bench_conc.py` run these tests;
 `results/` holds the raw output.
 
+## Optional: images
+
+gufo's vision encoder is compiled in and untouched by the patches. Download Unsloth's projector (903 MB) into the model folder:
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa30732ee31432c \
+    --include 'mmproj-BF16.gguf' --local-dir ~/models/qwen4
+```
+
+gufo loads `mmproj-BF16.gguf` automatically when it sits next to `MODEL`, or pass `MMPROJ=/path/to/mmproj-BF16.gguf ./run.sh`. Pictures go in the usual OpenAI `image_url` format.
+
 ## Output quality
 
 Checked with `tools/eval_quality.py` on 5 Dec 2026, thinking off, temperature 0:
@@ -209,7 +221,7 @@ everything else unchanged.
 
 ## Limits
 
-- One machine, one model file and the `balanced` power profile. Text only: the patched build was not tested with pictures.
+- One machine, one model file and the `balanced` power profile. Vision (`mmproj-BF16.gguf`) is wired up in `run.sh` and untouched by the patches, but was not measured here.
 - `SPEC=mtp` and `SPEC=off` are passed through to gufo but were not measured here.
 - Made against gufo commit `c4724bfc` of 4 Dec 2026. Expect to redo the patch when gufo changes these files.
 

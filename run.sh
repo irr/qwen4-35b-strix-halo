@@ -9,6 +9,7 @@
 # DRAFT     the DFlash2 drafter GGUF (required for SPEC=dflash2)
 # SPEC      how tokens are drafted: dflash2 (default), mtp (needs MTP) or off
 # MTP       the MTP draft GGUF, for SPEC=mtp
+# MMPROJ    optional vision projector GGUF (mmproj-BF16.gguf); gufo also auto-loads one next to MODEL
 # PORT      port (default 8000); BIND address (default 127.0.0.1; there is no API key)
 # SESSIONS  requests served at once (default 4); more queue
 # LEN       context per request (default 262144; native limit 1048576, e.g. LEN=1048576 SESSIONS=1)
@@ -50,6 +51,12 @@ case "${SPEC}" in
     off) args+=(--speculative off) ;;
     *) echo "SPEC: dflash2, mtp or off" >&2; exit 1 ;;
 esac
+if [[ -n "${MMPROJ:-}" ]]; then
+    MMPROJ="$(realpath "${MMPROJ}")"
+    [[ -f "${MMPROJ}" ]] || { echo "MMPROJ: no such file ${MMPROJ}" >&2; exit 1; }
+    mounts+=(-v "$(dirname "${MMPROJ}"):/models/mmproj:ro")
+    args+=(--mmproj "/models/mmproj/$(basename "${MMPROJ}")")
+fi
 
 mode=(--rm)
 if [[ "${DETACH:-0}" == "1" ]]; then
