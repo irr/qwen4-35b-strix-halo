@@ -11,7 +11,7 @@
 # MTP       the MTP draft GGUF, for SPEC=mtp
 # PORT      port (default 8000); BIND address (default 127.0.0.1; there is no API key)
 # SESSIONS  requests served at once (default 4); more queue
-# LEN       context per request (default 262144)
+# LEN       context per request (default 262144; native limit 1048576, e.g. LEN=1048576 SESSIONS=1)
 # DF_BASE / DF_ROW  how wide DFlash2 verifies (default 0.95 / 0.50, tuned for UD-Q4_K_XL-I4R128; 0.85 / 0.45 for Q4_K_M-I4R128;
 #           1.0 / 1.0 is gufo's own setting)
 # GUFO_DIR  where build.sh put gufo (default ./gufo)

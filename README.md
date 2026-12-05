@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on Strix Halo (gfx1151)
 
 Patches that make [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) run faster on AMD Strix Halo with
-[gufo](https://github.com/gufo-org/gufo), and scripts to build and serve it with the full 262k context: 200 tok/s on lists,
+[gufo](https://github.com/gufo-org/gufo), and scripts to build and serve it (262k context by default, up to 1M): 200 tok/s on lists,
 136 on code and 84 on prose for one user, up to 300 tok/s in total for 4, and prompts read at about 2,500 tok/s up to 128k.
 
 gufo already runs this model on Strix Halo at about 54 tok/s. This repository builds gufo from a pinned commit with one patch:
@@ -55,7 +55,7 @@ Thinking is on by default; `"chat_template_kwargs": {"enable_thinking": false}` 
 | `SPEC` | `dflash2` | how tokens are drafted: `dflash2`, `mtp` (with `MTP` set to an MTP draft GGUF) or `off` |
 | `PORT` / `BIND` | `8000` / `127.0.0.1` | where the OpenAI-compatible API listens. There is no API key, so only bind to `0.0.0.0` on a trusted network |
 | `SESSIONS` | `4` | requests served at once; more wait in a queue |
-| `LEN` | `262144` | context for each request |
+| `LEN` | `262144` | context for each request; the model's native limit is `1048576` (1M), e.g. `LEN=1048576 SESSIONS=1 ./run.sh` (untested past 200k) |
 | `DF_BASE` / `DF_ROW` | `0.95` / `0.50` | how many drafted tokens DFlash2 checks per step, scaled from gufo's own cost model (`1.0` / `1.0`). These values suit the I4R128 model; `0.85` / `0.45` suited a Q4_K_M-based one |
 | `GUFO_DIR` | `./gufo` | where `build.sh` put gufo |
 | `NAME` | `qwen4-strix-halo` | container name |
