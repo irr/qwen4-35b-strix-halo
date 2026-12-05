@@ -1,0 +1,20 @@
+qwen4-35b-strix-halo
+Copyright 2026 snailbrainx
+
+patches/gufo-strix-halo.diff changes gufo (https://github.com/gufo-org/gufo), Copyright (c) 2026 gufo
+contributors, licensed under the MIT License. It applies to gufo commit
+c4724bfc40c97997331723f97366e17adf609d8f and contains:
+
+  - Open gufo pull requests by their authors, under gufo's MIT License:
+      #1660  run RadixArk's DFlash2 drafter (mminggmmingg)
+      #1631  re-encode BF16 hyper-connection mixers as Q8_0 (mminggmmingg)
+      #1674  route BF16 PLE projections through DenseBf16Gemm (Chr1s28; merged upstream since)
+      #1671  read n-gram rows through the OS page cache (doctorjei)
+      #1608  I4R128 rotated 4-bit experts (doctorjei)
+    #1660 also adds tools/models/qwen4_35b_a3b/convert_dflash2.py.
+  - Changes made for this repository: native Q4_K/Q6_K routed down experts and dense
+    decode/prefill kernels, wave32 batched Q5_K MoE, I4R128 for Qwen4-35B-A3B with 32-row
+    batching, fused quantization steps, and the DFlash2 cost-scale settings
+    (GUFO_DFLASH2_BASE_SCALE, GUFO_DFLASH2_ROW_SCALE).
+
+tools/gguf_to_i4r128.cpp writes the I4R128 format defined by gufo pull request #1608.

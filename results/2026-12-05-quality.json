@@ -1,0 +1,59 @@
+{
+  "math": {
+    "warehouse": {
+      "pass": false,
+      "expected": "31008",
+      "tail": "esday total\" refers to something else? No, it's straightforward.\n\nLet's assume the question allows for the nearest whole"
+    },
+    "mod_pow": {
+      "pass": true,
+      "expected": "13",
+      "tail": "}$$\n$$68 + 42 = 110$$\n\nFinally, reduce 110 modulo 97:\n$$110 = 1 \\times 97 + 13$$\n$$110 \\equiv 13 \\pmod{97}$$\n\nANSWER: 13"
+    },
+    "trains": {
+      "pass": true,
+      "expected": "11:05",
+      "tail": "ion:** 2 hours 20 minutes\n\n$$ 08:45 + 2 \\text{ hours} = 10:45 $$\n$$ 10:45 + 20 \\text{ minutes} = 11:05 $$\n\nANSWER: 11:05"
+    },
+    "combinatorics": {
+      "pass": true,
+      "expected": "126",
+      "tail": " from {1,2,...,9}: C(9,4) = 126.\n\nLet me verify: C(9,4) = 9!/(4!\u00b75!) = (9\u00b78\u00b77\u00b76)/(4\u00b73\u00b72\u00b71) = 3024/24 = 126.\n\nANSWER: 126"
+    },
+    "linear_sys": {
+      "pass": true,
+      "expected": "229",
+      "tail": "(2) + 3 + 2(-1) = -4 + 3 - 2 = -3 \u2713\n\n**Compute 100x + 10y + z:**\n100(2) + 10(3) + (-1) = 200 + 30 - 1 = 229\n\nANSWER: 229"
+    },
+    "probability": {
+      "pass": true,
+      "expected": "47/66",
+      "tail": " 3, 6, 11, 22, 33, 66.\nSince 47 does not divide 66, the fraction $\\frac{47}{66}$ is in its simplest form.\n\nANSWER: 47/66"
+    }
+  },
+  "code": {
+    "lru_ttl": {
+      "pass": true,
+      "detail": "pass"
+    },
+    "intervals": {
+      "pass": true,
+      "detail": "pass"
+    }
+  },
+  "needle_4k": {
+    "pass": true,
+    "detail": "OBSIDIAN-FALCON-7492"
+  },
+  "c4_parity": {
+    "pass": true,
+    "detail": "c1=e145f129f0f1e3c4 exact=0/4 prefix100=4/4 hashes=['e3b2c8ed3eacdc0e', 'e3b2c8ed3eacdc0e', 'e3b2c8ed3eacdc0e', 'e3b2c8ed3eacdc0e']"
+  },
+  "summary": {
+    "math_score": "5/6",
+    "code_score": "2/2",
+    "needle_4k": true,
+    "c4_parity": true,
+    "elapsed_s": 37.8
+  }
+}
