@@ -1559,10 +1559,10 @@ index 5fd634d8..3b2a7191 100644
    }
 diff --git a/src/families/qwen/qwen4exp_engine/i4r_stages.cpp b/src/families/qwen/qwen4exp_engine/i4r_stages.cpp
 new file mode 100644
-index 00000000..58dd810b
+index 00000000..17063cd1
 --- /dev/null
 +++ b/src/families/qwen/qwen4exp_engine/i4r_stages.cpp
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +#include "src/families/qwen/qwen4exp_engine/i4r_stages.hpp"
 +
 +#include <hip/hip_runtime.h>
@@ -1670,7 +1670,8 @@ index 00000000..58dd810b
 +        .group_slots = Words<std::int32_t>(2),
 +        .group_items = Words<int2>(3),
 +        .group_n_items = Words<std::int32_t>(4),
-+        .xr = Words<__half>(5)};
++        .xr = Words<__half>(5),
++        .x_half = half(routing.scratch.x_half)};
 +    if (rocm::I4rGateUp(a, ctx.stream) && ctx.defaults.JoinSide(ctx) &&
 +        rocm::I4rDown(a, ctx.stream))
 +      return true;
@@ -1799,7 +1800,7 @@ index 00000000..025e1835
 +
 +#endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_I4R_STAGES_HPP_
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/batch.cpp b/src/families/qwen/qwen4exp_engine/rocm/batch.cpp
-index 291a3864..ee492cbb 100644
+index 291a3864..458dc8a6 100644
 --- a/src/families/qwen/qwen4exp_engine/rocm/batch.cpp
 +++ b/src/families/qwen/qwen4exp_engine/rocm/batch.cpp
 @@ -803,7 +803,8 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
@@ -1830,7 +1831,19 @@ index 291a3864..ee492cbb 100644
    const bool q8 = up.type == core::GgmlType::kQ8_0 &&
                    gate.type == core::GgmlType::kQ8_0 && up.rows == gate.rows &&
                    up.cols == gate.cols;
-@@ -912,6 +924,22 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
+@@ -884,8 +896,9 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
+   }
+   if (q8 && !QuantizeBatch(x, rows, up.cols, error))
+     return false;
+-  for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+-    const auto n = std::min(kDecodeRows, rows - r);
++  const std::uint32_t step = q8 ? 32U : kDecodeRows;
++  for (std::uint32_t r = 0; r < rows; r += step) {
++    const auto n = std::min(step, rows - r);
+     if (q8) {
+       const auto* input = static_cast<const std::uint8_t*>(base.x_q8t) +
+                           qwen4exp_mmq_q8_1_bytes(r, up.cols);
+@@ -912,6 +925,22 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
      return Moe(l, x, out, rows, error);
    const auto& c = config();
    const Scratch base = s_;
@@ -1853,7 +1866,7 @@ index 291a3864..ee492cbb 100644
    if (!DenseBatch(l.router, x, base.router, rows, error))
      return false;
    RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
-@@ -920,8 +948,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
+@@ -920,8 +949,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                         error) ||
        !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
      return false;
@@ -1865,7 +1878,7 @@ index 291a3864..ee492cbb 100644
      const bool reuse_q8 =
          q8t_src_ == x && q8t_rows_ == rows && q8t_cols_ == c.hidden_size;
      // Share expert weights across request boundaries while retaining the
-@@ -1281,7 +1310,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
+@@ -1281,7 +1311,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                        rows, error))
          return false;
        if (dflash2())
@@ -2035,7 +2048,7 @@ index dfd0be1d..353cf6b4 100644
            return false;
          }
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/dflash2.hip b/src/families/qwen/qwen4exp_engine/rocm/dflash2.hip
-index 02bd0142..0b278cef 100644
+index 02bd0142..416c0e61 100644
 --- a/src/families/qwen/qwen4exp_engine/rocm/dflash2.hip
 +++ b/src/families/qwen/qwen4exp_engine/rocm/dflash2.hip
 @@ -1,12 +1,14 @@
@@ -2289,6 +2302,22 @@ index 02bd0142..0b278cef 100644
    const AttnArgs& a = b.a[blockIdx.z];
    constexpr int NQ = kBlock;
    const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+@@ -1136,12 +1182,12 @@ __global__ void __launch_bounds__(NW * 32)
+     int8_t sc[8];
+     __builtin_memcpy(sc, blk + 192 + 8 * n, 8);
+     const float d = __half2float(*(const __half*)(blk + 208));
+-    // (rolled for more than two tiles: unrolled, 33 to 64 rows spill)
+-#pragma unroll(NTILES <= 2 ? 4 : 1)
++    // (rolled for more than one tile: unrolled, 17+ rows spill on gfx1151)
++#pragma unroll(NTILES <= 1 ? 4 : 1)
+     for (int r = 0; r < 4; ++r) {
+       const int b = sbk * 8 + 4 * n + r;
+       int sc0, sc1;
+-      if constexpr (NTILES <= 2) {
++      if constexpr (NTILES <= 1) {
+         sc0 = sc[2 * r];
+         sc1 = sc[2 * r + 1];
+       } else {  // no indexed register arrays in the rolled loop
 @@ -1433,10 +1479,12 @@ __global__ void __launch_bounds__(256)
  
  // Exact rescoring of shortlisted head rows: wave per (row, candidate), the
@@ -2951,7 +2980,7 @@ index 2b16552a..83610f2a 100644
    mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
    bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp b/src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp
-index 477241c3..81b5dafd 100644
+index 477241c3..3afce0af 100644
 --- a/src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp
 +++ b/src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp
 @@ -8,18 +8,40 @@ namespace gufo::models::qwen4exp::rocm {
@@ -3005,30 +3034,54 @@ index 477241c3..81b5dafd 100644
    }
    return Dense(w, q.x, out, q.n, error_msg);
  }
-@@ -46,6 +68,22 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
-     }
-     return true;
-   }
-+  if (!MatrixRows(n_tokens) && up.type == GgmlType::kQ4_K &&
-+      gate.type == GgmlType::kQ4_K && up.rows == gate.rows &&
-+      up.cols == gate.cols && up.cols % 256 == 0) {
-+    Q8Input xq;
-+    if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
-+      return false;
+@@ -30,18 +52,43 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
+                           std::string* error_msg) const {
+   // Decode and verification use the same fused projections and activation.
+   // A different SwiGLU rounding can change later activation quantization.
+-  if (!MatrixRows(n_tokens) && up.type == GgmlType::kQ8_0 &&
++  if (!prefill_phase && n_tokens <= 32 && up.type == GgmlType::kQ8_0 &&
+       gate.type == GgmlType::kQ8_0 && up.rows == gate.rows &&
+       up.cols == gate.cols) {
++    const void* qdata = nullptr;
++    if (n_tokens <= kVecBatch) {
++      Q8Input xq;
++      if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
++        return false;
++      }
++      qdata = xq.data;
++    } else {
++      if (!QuantizeBatch(x, n_tokens, up.cols, error_msg)) {
++        return false;
++      }
++      qdata = s_.x_q8t;
 +    }
-+    if (qwen4exp_mmq_q4_K_dense_gated_vec_preq(
-+            up.data, gate.data, xq.data, out, static_cast<int>(up.rows),
++    if (qwen4exp_mmq_q8_0_dense_vec_preq(
++            up.data, gate.data, qdata, out, static_cast<int>(up.rows),
 +            static_cast<int>(n_tokens), static_cast<int>(up.cols),
 +            stream_) != 0) {
-+      AssignError(error_msg, "gated Q4_K GEMV failed");
++      AssignError(error_msg, "gated Q8_0 GEMV failed");
 +      return false;
 +    }
 +    return true;
 +  }
-   // Swiglu is in place over its first operand.
-   if (!Dense(gate, x, out, n_tokens, error_msg) ||
-       !Dense(up, x, s_.shexp_gate, n_tokens, error_msg)) {
-@@ -56,7 +94,9 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
++  if (!MatrixRows(n_tokens) && up.type == GgmlType::kQ4_K &&
++      gate.type == GgmlType::kQ4_K && up.rows == gate.rows &&
++      up.cols == gate.cols && up.cols % 256 == 0) {
+     Q8Input xq;
+     if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
+       return false;
+     }
+-    if (qwen4exp_mmq_q8_0_dense_vec_preq(
++    if (qwen4exp_mmq_q4_K_dense_gated_vec_preq(
+             up.data, gate.data, xq.data, out, static_cast<int>(up.rows),
+             static_cast<int>(n_tokens), static_cast<int>(up.cols),
+             stream_) != 0) {
+-      AssignError(error_msg, "gated Q8_0 GEMV failed");
++      AssignError(error_msg, "gated Q4_K GEMV failed");
+       return false;
+     }
+     return true;
+@@ -56,7 +103,9 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
    // the tiled Q8 layout; the cache lets Dense skip its activation pass.
    if (down != nullptr && down->cols == up.rows && MatrixRows(n_tokens) &&
        n_tokens <= options_.max_batch) {
@@ -3039,7 +3092,55 @@ index 477241c3..81b5dafd 100644
        // A private F16 buffer: s_.x_half keeps the narrowed token rows the
        // router left there, which the routed experts read next.
        SwigluHalf(out, s_.shexp_gate, s_.shexp_half,
-@@ -140,31 +180,40 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
+@@ -102,25 +151,33 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
+ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
+                        std::string* error_msg) const {
+   const DeviceTensor& w = model_->output_q6k();
+-  constexpr std::uint32_t kRows = 8;
++  constexpr std::uint32_t kRows = 32;
+   for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
+     const std::uint32_t rows = std::min(kRows, n_tokens - r0);
+     const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+-    Q8Input q;
+-    if (!Quantize(src, rows, w.cols, &q, error_msg))
+-      return false;
+-    const void* input = q.data;
+-    if (input == nullptr) {
+-      // A prefill pass defers quantization to its tiled kernels; these rows
+-      // take the decode layout in one of the alternating slots.
+-      void* slot = s_.x_q8[q8_slot_];
+-      q8_slot_ ^= 1u;
+-      if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
+-                                     static_cast<int>(w.cols), stream_) != 0) {
+-        AssignError(error_msg, "activation quantization failed");
++    const void* input = nullptr;
++    if (rows <= kVecBatch) {
++      Q8Input q;
++      if (!Quantize(src, rows, w.cols, &q, error_msg))
+         return false;
++      input = q.data;
++      if (input == nullptr) {
++        // A prefill pass defers quantization to its tiled kernels; these rows
++        // take the decode layout in one of the alternating slots.
++        void* slot = s_.x_q8[q8_slot_];
++        q8_slot_ ^= 1u;
++        if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
++                                       static_cast<int>(w.cols),
++                                       stream_) != 0) {
++          AssignError(error_msg, "activation quantization failed");
++          return false;
++        }
++        input = slot;
+       }
+-      input = slot;
++    } else {
++      if (!QuantizeBatch(src, rows, w.cols, error_msg))
++        return false;
++      input = s_.x_q8t;
+     }
+     if (qwen4exp_mmq_q6_K_dense_vec_preq(
+             w.data, input, out + static_cast<std::size_t>(r0) * w.rows,
+@@ -140,31 +197,40 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
    }
    if (&w == &model_->output() && !model_->output_q6k().empty())
      return HeadQ6K(x, out, n_tokens, error_msg);
@@ -3097,7 +3198,7 @@ index 477241c3..81b5dafd 100644
    }
    if (w.type == GgmlType::kQ8_0) {
      if (!MatrixRows(n_tokens)) {
-@@ -370,6 +419,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
+@@ -370,6 +436,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
          rc = qwen4exp_mmq_q5_K_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                         stream_);
          break;
@@ -3108,7 +3209,7 @@ index 477241c3..81b5dafd 100644
        case GgmlType::kQ5_1:
          rc = qwen4exp_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                         stream_);
-@@ -989,14 +1042,18 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+@@ -989,14 +1059,18 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
    if (!l.ssm_in.empty()) {
      // Wide prefill convolves QKV in the projection's LDS tile. The raw
      // boundary rows remain available for the rolling history update.
@@ -3133,7 +3234,7 @@ index 477241c3..81b5dafd 100644
        convolved = DenseF16SsmGemm(
            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
            l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
-@@ -1008,7 +1065,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+@@ -1008,7 +1082,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                rows.tokens[i] = checkpoint.tokens[i];
              return rows;
            }(),
@@ -3142,7 +3243,7 @@ index 477241c3..81b5dafd 100644
        if (convolved) {
          if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
                     error_msg)) {
-@@ -1062,8 +1119,10 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+@@ -1062,8 +1136,10 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
    // Keep the same activation precision across prefill chunk boundaries.
    // The F16 epilogue reuses the F32 output allocation. Switching this
    // projection to Q8 for a short tail changes every subsequent layer.
@@ -3154,7 +3255,7 @@ index 477241c3..81b5dafd 100644
                       n_tokens <= options_.max_batch;
    const bool half_output = tiled && c.MatchGeometry().has_value() &&
                             l.ssm_out.rows == c.hidden_size &&
-@@ -1073,12 +1132,15 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+@@ -1073,12 +1149,15 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
    // Shift successive rows off the 12 KiB pitch while retaining every half.
    // The existing F32 scratch has room for these slightly padded F16 rows.
    const std::uint32_t half_stride =
@@ -3172,7 +3273,7 @@ index 477241c3..81b5dafd 100644
                          l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
    if (!GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta,
                       l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
-@@ -1101,8 +1163,18 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
+@@ -1101,8 +1180,18 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
      return true;
    }
    if (half_output) {
@@ -3193,7 +3294,7 @@ index 477241c3..81b5dafd 100644
        AssignError(error_msg, "SSM output F16 GEMM failed");
        return false;
      }
-@@ -1162,19 +1234,28 @@ bool Executor::DefaultAttention(
+@@ -1162,19 +1251,28 @@ bool Executor::DefaultAttention(
        IndexerCapacity(c, options_.max_batch, max_context);
    bool prepared = false;
    if (!l.attn_qkv.empty()) {
@@ -3224,7 +3325,7 @@ index 477241c3..81b5dafd 100644
        if (!prepared) {
          AssignError(error_msg, "fused attention projection failed");
          return false;
-@@ -1406,7 +1487,10 @@ bool Executor::DefaultAttention(
+@@ -1406,7 +1504,10 @@ bool Executor::DefaultAttention(
    const std::uint32_t q_dim = c.AttentionQDim();
    const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
    // A decode batch's output projection reads the gate's Q8_1 rows.
@@ -3236,7 +3337,7 @@ index 477241c3..81b5dafd 100644
        l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
        SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
      return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
-@@ -1438,7 +1522,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+@@ -1438,7 +1539,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
      RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                 c.num_experts, used, stream_);
    }
@@ -3245,7 +3346,29 @@ index 477241c3..81b5dafd 100644
      ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                   stream_);
      counts_tokens_ = n_tokens;
-@@ -1491,8 +1575,19 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
+@@ -1453,7 +1554,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+   }
+   // Only the Q8_0 shared expert overlaps (see DefaultMoeFfn).
+   const bool overlap = (ExpertMatrixRows(n_tokens) ||
+-                        (decode_overlap_ && n_tokens <= kVecBatch)) &&
++                        (decode_overlap_ && n_tokens <= 32)) &&
+                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
+                        l.shexp_up.type == GgmlType::kQ8_0 &&
+                        l.shexp_down.type == GgmlType::kQ8_0;
+@@ -1471,7 +1572,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
+       overlap,
+       {s_.gate_e, s_.up_e, s_.down_e, s_.shexp_up, s_.shexp_gate, s_.shexp_out,
+        s_.expert_counts, s_.routed_bounds, s_.routed_cursors, s_.rows_token,
+-       s_.rows_slot, s_.routed_tiles}};
++       s_.rows_slot, s_.routed_tiles,
++       (half_src_ == x && half_rows_ == n_tokens &&
++        half_cols_ == c.hidden_size && !half_bf16_)
++           ? s_.x_half
++           : nullptr}};
+   // An override that forked the shared expert and failed still leaves the
+   // main stream joined (the default joins before it returns).
+   struct JoinGuard {
+@@ -1491,13 +1596,29 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
    }
    if (shexp_half_ready_) {
      shexp_half_ready_ = false;
@@ -3267,7 +3390,17 @@ index 477241c3..81b5dafd 100644
        AssignError(error_msg, "shared expert F16 GEMM failed");
        return false;
      }
-@@ -1680,7 +1775,9 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
+     return true;
+   }
++  if (!prefill_phase && n_tokens > kVecBatch && n_tokens <= 32 &&
++      l.shexp_down.type == GgmlType::kQ8_0) {
++    return DenseBatch(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens,
++                      error_msg);
++  }
+   return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
+ }
+ 
+@@ -1680,7 +1801,9 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
            l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
           l.ffn_up_exps.type == l.ffn_gate_exps.type &&
           (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
@@ -3277,7 +3410,7 @@ index 477241c3..81b5dafd 100644
            l.ffn_down_exps.type == GgmlType::kQ8_0) &&
           c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
  }
-@@ -1749,7 +1846,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+@@ -1749,7 +1872,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
      }
      const WeightType down_type =
          l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
@@ -3288,7 +3421,7 @@ index 477241c3..81b5dafd 100644
      // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
      // rows' weights once for up to 128 tokens.
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp b/src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp
-index 91277531..1fd913ba 100644
+index 91277531..68f48b4e 100644
 --- a/src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp
 +++ b/src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp
 @@ -515,9 +515,13 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
@@ -3364,12 +3497,23 @@ index 91277531..1fd913ba 100644
      // The last target layer's query outputs have no later cache consumer.
      // Preserve all K/V/indexer rows and the final query's original tile.
      const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
+@@ -667,7 +682,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
+           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
+       // The wide FFN reads the mix only through its F16 rows (router, routed
+       // experts) and tiled Q8 rows (shared expert).
+-      const bool no_f32 = prefill_phase && defer_residual_ &&
++      const bool i4r_prompt = l.ffn_gate_exps.format_state != nullptr &&
++                              rows >= 96 && c.hidden_size % 256 == 0;
++      const bool no_f32 = prefill_phase && (defer_residual_ || i4r_prompt) &&
+                           rows <= options_.max_batch &&
+                           l.router.type == GgmlType::kF16 &&
+                           l.shexp_gate.type == GgmlType::kQ8_0 &&
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hip.cpp b/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hip.cpp
 new file mode 100644
-index 00000000..d043cfd3
+index 00000000..6938e10e
 --- /dev/null
 +++ b/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hip.cpp
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,950 @@
 +#include "src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp"
 +
 +#include <hip/hip_fp16.h>
@@ -3543,14 +3687,18 @@ index 00000000..d043cfd3
 +};
 +
 +// Dot of this lane's quarters of a row with the staged input, summed over
-+// the four lanes of the row.
++// the four lanes of the row. Serializing acc across blocks prevents LLVM from
++// hoisting all NB LDS reads simultaneously (lowering VGPRs for higher CU
++// occupancy while keeping all NB global weight loads in flight).
 +template<int NB>
 +__device__ __forceinline__ float RowDot(const u32x4 (&c)[NB], const __half* s,
 +                                        const _Float16* xs, int q) {
 +  float acc = 0.0f;
 +#pragma unroll
-+  for (int b = 0; b < NB; ++b)
++  for (int b = 0; b < NB; ++b) {
 +    acc = fmaf(DotQuarter(c[b], xs + b * 128, q), __half2float(s[b]), acc);
++    asm volatile("" : "+v"(acc));
++  }
 +  acc += __shfl_xor(acc, 1, kWave);
 +  return acc + __shfl_xor(acc, 2, kWave);
 +}
@@ -3605,9 +3753,12 @@ index 00000000..d043cfd3
 +    if (q == 0)
 +      (up ? a.up_part : a.gate_part)[std::size_t(ms) * a.ff + row] = acc;
 +  }
++
 +  if (!LastArrival(a.up_counters + slot * tiles + tile, 4u) || tid >= kWave)
 +    return;
-+  // Down input: Hn(su_down * silu(sv_gate * Hn(g)) * sv_up * Hn(u)).
++  // Down input: Hn(su_down * silu(sv_gate * Hn(g)) * sv_up * Hn(u)), stored
++  // directly as Stage-ordered f16 inside each tile's own 512-byte gate_part
++  // region (zero cross-slot overlap, half the DownKernel bandwidth).
 +#pragma unroll 1
 +  for (int m = 0; m < n_mem; ++m) {
 +    float* gp = a.gate_part + std::size_t(members[m]) * a.ff + tile * 128;
@@ -3627,9 +3778,10 @@ index 00000000..d043cfd3
 +             At(a.su_down, i);
 +    }
 +    Fwht128Wave(g);
++    _Float16* gph = reinterpret_cast<_Float16*>(gp);
 +#pragma unroll
 +    for (int j = 0; j < 4; ++j)
-+      gp[lane + 32 * j] = g[j];
++      Stage(gph, lane + 32 * j, g[j]);
 +  }
 +}
 +
@@ -3660,6 +3812,8 @@ index 00000000..d043cfd3
 +
 +// grid.x = n_tokens * (hidden / 128) * used * 2: per token and 128-row tile,
 +// its slots times the two 64-row halves.
++// Reads Stage-ordered f16 tiles written by GateUpKernel directly via vector
++// loads, halving gate_part bandwidth while keeping all c[NB] loads in flight.
 +template<int NB>
 +__global__ __launch_bounds__(kThreads) void DownKernel(I4rExpertArgs a) {
 +  __shared__ __attribute__((aligned(16))) _Float16 xs[NB * 128];
@@ -3690,14 +3844,18 @@ index 00000000..d043cfd3
 +#pragma unroll
 +    for (int b = 0; b < NB; ++b)
 +      asm volatile("" : "+v"(c[b]));
-+    const float* din = a.gate_part + std::size_t(ms) * NB * 128;
-+    for (int i = tid; i < NB * 128; i += kThreads)
-+      Stage(xs, i, din[i]);
++    const float* gp_slot = a.gate_part + std::size_t(ms) * NB * 128;
++    for (int i = tid; i < NB * 16; i += kThreads) {
++      const int b = i >> 4, kv = i & 15;
++      const u32x4* src = reinterpret_cast<const u32x4*>(gp_slot + b * 128);
++      reinterpret_cast<u32x4*>(xs + b * 128)[kv] = src[kv];
++    }
 +    __syncthreads();
 +    const float acc = RowDot<NB>(c, w.scales, xs, q);
 +    if (q == 0)
 +      a.down_part[std::size_t(ms) * a.hidden + row] = acc;
 +  }
++
 +  // One arrival per member token's tile; the last to arrive combines it.
 +#pragma unroll 1
 +  for (int m = 0; m < n_mem; ++m) {
@@ -3723,85 +3881,171 @@ index 00000000..d043cfd3
 +// Prompt passes: the slots are grouped by expert on the device, and each
 +// 64-token tile of an expert's slots is a work item. A workgroup takes one
 +// item and 256 rows of the expert's matrix (for gate and up, 128 gate rows
-+// and the matching 128 up rows, so it also finishes them), decodes the codes
-+// to f16 in registers and multiplies on the matrix cores. Down writes each
-+// slot's output; CombineKernel then combines every token.
-+typedef _Float16 v16h __attribute__((ext_vector_type(16)));
++// and the matching 128 up rows, so it also finishes them), unpacks the 4-bit
++// codes to unsigned uint8 [0..15] in registers and multiplies against
++// Hadamard-rotated int8 activations on gfx1151's 2x-rate INT8 matrix cores
++// (v_wmma_i32_16x16x16_iu8), applying the -8*sum(x_q) bias and block scales
++// once per 128-value block. Down writes coalesced f16; CombineKernel finishes.
++typedef int v4i __attribute__((ext_vector_type(4)));
++typedef int v8i __attribute__((ext_vector_type(8)));
 +typedef float v8f __attribute__((ext_vector_type(8)));
 +
 +constexpr int kTileTokens = 64;
 +constexpr int kTileRows = 256;
-+constexpr int kStride = 136;  // halves per staged token row (128 + 8)
++constexpr int kStride = 128;
++
++// 128-element symmetric int8 block of a Hadamard-rotated activation, with its
++// FP32 dequant scale and precomputed 8 * sum(q) zero-point correction for
++// unsigned-nibble I4R128 weights (q_w - 8). 144 bytes (16-byte aligned), fits
++// inside the existing 256-byte xr and 512-byte gate_part block allocations.
++struct alignas(16) I8Block {
++  std::int8_t q[128];
++  float scale;
++  std::int32_t bias;
++  std::int32_t pad[2];
++};
++static_assert(sizeof(I8Block) == 144, "I8Block must be 16-byte aligned");
 +
 +struct PromptLds {
-+  _Float16 b[2][kTileTokens][kStride];  // double-buffered input blocks
++  std::int8_t b[2][kTileTokens][kStride];  // 16,384 B XOR-swizzled int8 inputs
++  float sx[2][kTileTokens];                //    512 B block scales
++  std::int32_t bx[2][kTileTokens];         //    512 B 8 * sum(q_x) biases
 +};
 +
-+// Sixteen f16 weights of one row: the low nibbles of a 16-byte quarter
-+// (values 16q..) or the high ones (64 + 16q..), times the block scale.
-+__device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale) {
-+  const half2_t bias = AsHalf2(0x64086408u);
-+  v16h f;
-+  half2_t* h = reinterpret_cast<half2_t*>(&f);
-+#pragma unroll
-+  for (int k = 0; k < 4; ++k) {
-+    const std::uint32_t t = (high ? (c[k] >> 4) : c[k]) & 0x0F0F0F0Fu;
-+    h[2 * k] =
-+        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04010400u)) - bias) *
-+        scale;
-+    h[2 * k + 1] =
-+        (AsHalf2(__builtin_amdgcn_perm(0x64646464u, t, 0x04030402u)) - bias) *
-+        scale;
++static_assert(sizeof(PromptLds) == 17408,
++              "PromptLds must fit >= 2 workgroups per 64 KB CU");
++static_assert(sizeof(PromptLds) >= 16 * 260 * sizeof(float),
++              "PromptLds must hold 16-token epilogue transpose");
++
++struct I8Fetch {
++  u32x4 v[2];
++  float sx;
++  std::int32_t bx;
++};
++
++// Store 32 int8 values (two 16-byte chunks at c0_chunk, c0_chunk+1) with XOR
++// swizzle on the 16-byte chunk index (zero bank conflicts on ds_read_b128).
++__device__ __forceinline__ void PutSwizzled(PromptLds& s, int buf, int st,
++                                            int t4, const I8Fetch& f) {
++  const int c0_chunk = t4 * 2;
++  const int k0 = c0_chunk ^ (st & 7);
++  const int k1 = (c0_chunk + 1) ^ (st & 7);
++  __builtin_memcpy(&s.b[buf][st][k0 * 16], &f.v[0], 16);
++  __builtin_memcpy(&s.b[buf][st][k1 * 16], &f.v[1], 16);
++  if (t4 == 0) {
++    s.sx[buf][st] = f.sx;
++    s.bx[buf][st] = f.bx;
 +  }
-+  return f;
 +}
 +
-+// acc += a * b (wave32 16x16x16, f16 in, f32 accumulate). Written as
-+// assembly: through the builtin, gfx1151's 16-bit lowering rebuilt the
-+// decoded operand before every instruction.
-+__device__ __forceinline__ void WmmaF16(v8f& acc, const v16h& a,
-+                                        const v16h& b) {
-+  using u32x8 = __attribute__((__vector_size__(32))) std::uint32_t;
-+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-+      : "+v"(acc)
-+      : "v"(__builtin_bit_cast(u32x8, a)), "v"(__builtin_bit_cast(u32x8, b)));
++// Quantize one Hadamard-rotated 128-element wave block (4 floats/lane) to
++// I8Block in one wave pass.
++__device__ __forceinline__ void StoreI8Block(I8Block* dst, const float v[4]) {
++  const int lane = threadIdx.x & (kWave - 1);
++  float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
++                   fmaxf(fabsf(v[2]), fabsf(v[3])));
++#pragma unroll
++  for (int s = 16; s > 0; s >>= 1)
++    mx = fmaxf(mx, __shfl_xor(mx, s, kWave));
++  const float scale = mx * (1.0f / 127.0f);
++  const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
++  int sum = 0;
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    const int q = max(-127, min(127, __float2int_rn(v[j] * inv)));
++    dst->q[lane + 32 * j] = static_cast<std::int8_t>(q);
++    sum += q;
++  }
++#pragma unroll
++  for (int s = 16; s > 0; s >>= 1)
++    sum += __shfl_xor(sum, s, kWave);
++  if (lane == 0) {
++    dst->scale = scale;
++    dst->bias = 8 * sum;
++  }
 +}
 +
-+// The two row tiles of a wave: codes and scale of block b.
++// Sixteen unsigned uint8 weights [0..15] of one row: the low nibbles of a
++// 16-byte quarter (values 16q..) or the high ones (64 + 16q..).
++__device__ __forceinline__ v4i DecodeU8K16(u32x4 c, bool high) {
++  v4i out;
++#pragma unroll
++  for (int k = 0; k < 4; ++k)
++    out[k] = static_cast<int>((high ? (c[k] >> 4) : c[k]) & 0x0F0F0F0Fu);
++  return out;
++}
++
++// The two row tiles of a wave: codes and FP32 block scale of block b.
 +struct Rows {
 +  const std::uint8_t* codes[2];
 +  const __half* scales[2];
-+  __device__ void Load(int b, u32x4 (&c)[2][4], half2_t (&s)[2]) const {
++  __device__ void Load(int b, u32x4 (&c)[2][4], float (&s)[2]) const {
 +#pragma unroll
 +    for (int i = 0; i < 2; ++i) {
 +#pragma unroll
 +      for (int q = 0; q < 4; ++q)
 +        c[i][q] = *reinterpret_cast<const u32x4*>(codes[i] + b * 64 + q * 16);
-+      const _Float16 v = __builtin_bit_cast(_Float16, scales[i][b]);
-+      s[i] = half2_t{v, v};
++      s[i] = __half2float(scales[i][b]);
 +    }
 +  }
 +};
 +
-+// One 128-value block of the staged input against the wave's two row tiles,
-+// for the item's filled 16-token groups.
++// One 128-value block of staged int8 inputs against the wave's two row tiles,
++// using gfx1151's 2x-rate INT8 WMMA (unsigned uint8 weights x signed int8 x),
++// reading each LDS tile once and scaling once per 128-value block.
 +__device__ __forceinline__ void PromptBlock(const PromptLds& s, int buf,
 +                                            const u32x4 (&c)[2][4],
-+                                            const half2_t (&sc)[2],
++                                            const float (&sc)[2],
 +                                            v8f (&acc)[2][4], int n_groups) {
 +  const int lane = threadIdx.x & (kWave - 1);
++  const int half = lane >> 4;
++  v8i blk[2][4];
++#pragma unroll
++  for (int i = 0; i < 2; ++i)
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++      blk[i][j] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
 +#pragma unroll
 +  for (int kk = 0; kk < 8; ++kk) {
-+    const v16h a0 = DecodeK16(c[0][kk & 3], kk >= 4, sc[0]);
-+    const v16h a1 = DecodeK16(c[1][kk & 3], kk >= 4, sc[1]);
++    const v4i a0 = DecodeU8K16(c[0][kk & 3], kk >= 4);
++    const v4i a1 = DecodeU8K16(c[1][kk & 3], kk >= 4);
 +#pragma unroll
 +    for (int j = 0; j < 4; ++j) {
 +      if (j >= n_groups)
 +        break;
-+      v16h b;
-+      __builtin_memcpy(&b, &s.b[buf][j * 16 + (lane & 15)][kk * 16], 32);
-+      WmmaF16(acc[0][j], a0, b);
-+      WmmaF16(acc[1][j], a1, b);
++      const int row = j * 16 + (lane & 15);
++      const int kswz = kk ^ (row & 7);
++      v4i b;
++      __builtin_memcpy(&b, &s.b[buf][row][kswz * 16], 16);
++      blk[0][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
++          false, a0, true, b, blk[0][j], false);
++      blk[1][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
++          false, a1, true, b, blk[1][j], false);
++    }
++  }
++  float sx[4];
++  std::int32_t bx[4];
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    const int row = j * 16 + (lane & 15);
++    sx[j] = s.sx[buf][row];
++    bx[j] = s.bx[buf][row];
++  }
++#pragma unroll
++  for (int k = 0; k < 8; ++k) {
++    const int r_src = 2 * k + half;
++    const float sw0 = __shfl(sc[0], r_src, 16);
++    const float sw1 = __shfl(sc[1], r_src, 16);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      if (j >= n_groups)
++        break;
++      acc[0][j][k] =
++          fmaf(sw0 * sx[j], static_cast<float>(blk[0][j][k] - bx[j]),
++               acc[0][j][k]);
++      acc[1][j][k] =
++          fmaf(sw1 * sx[j], static_cast<float>(blk[1][j][k] - bx[j]),
++               acc[1][j][k]);
 +    }
 +  }
 +}
@@ -3840,6 +4084,8 @@ index 00000000..d043cfd3
 +}
 +
 +// xr = Hn(su * x) per 128-value block, in f16: gate and up's input.
++// Consumes the F16 copy from HcMixF16Gemm when present (halves read traffic
++// and lets HcMix skip writing the unused F32 mixed buffer).
 +__global__ void RotateInputKernel(I4rExpertArgs a, int total) {
 +  const int w = blockIdx.x * 8 + threadIdx.x / kWave;
 +  if (w >= total)
@@ -3848,14 +4094,19 @@ index 00000000..d043cfd3
 +  const int blocks = a.hidden / 128, b = w % blocks;
 +  const std::size_t base = std::size_t(w) * 128;
 +  float v[4];
++  if (a.x_half != nullptr) {
 +#pragma unroll
-+  for (int j = 0; j < 4; ++j)
-+    v[j] =
-+        a.x[base + lane + 32 * j] * At(a.su_experts, b * 128 + lane + 32 * j);
++    for (int j = 0; j < 4; ++j)
++      v[j] = At(a.x_half, base + lane + 32 * j) *
++             At(a.su_experts, b * 128 + lane + 32 * j);
++  } else {
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++      v[j] =
++          a.x[base + lane + 32 * j] * At(a.su_experts, b * 128 + lane + 32 * j);
++  }
 +  Fwht128Wave(v);
-+#pragma unroll
-+  for (int j = 0; j < 4; ++j)
-+    a.xr[base + lane + 32 * j] = __float2half(v[j]);
++  StoreI8Block(reinterpret_cast<I8Block*>(a.xr) + w, v);
 +}
 +
 +// The item, its first slot index and token count; false past the list.
@@ -3873,8 +4124,7 @@ index 00000000..d043cfd3
 +  }
 +};
 +
-+// Runs the K walk: block b + 1's codes and input are fetched while block b
-+// multiplies; Stage(buf, b) puts block b's input in LDS.
++// Runs the K walk: overlaps block b + 1's int8 input fetch with PromptBlock.
 +template<int NB, typename Fetch, typename Put>
 +__device__ __forceinline__ void PromptWalk(PromptLds& s, const Rows& rows,
 +                                           v8f (&acc)[2][4], int n_groups,
@@ -3884,35 +4134,26 @@ index 00000000..d043cfd3
 +#pragma unroll
 +    for (int j = 0; j < 4; ++j)
 +      acc[i][j] = v8f{};
-+  u32x4 c[2][4], cn[2][4];
-+  half2_t sc[2], scn[2];
-+  rows.Load(0, c, sc);
 +  auto x = fetch(0);
 +  put(0, x);
 +  __syncthreads();
 +#pragma unroll 1
 +  for (int b = 0; b < NB; ++b) {
++    u32x4 c[2][4];
++    float sc[2];
++    rows.Load(b, c, sc);
 +    const bool more = b + 1 < NB;
-+    if (more) {
-+      rows.Load(b + 1, cn, scn);
++    if (more)
 +      x = fetch(b + 1);
-+    }
 +    PromptBlock(s, b & 1, c, sc, acc, n_groups);
 +    if (more) {
 +      put((b + 1) & 1, x);
-+#pragma unroll
-+      for (int i = 0; i < 2; ++i) {
-+        sc[i] = scn[i];
-+#pragma unroll
-+        for (int q = 0; q < 4; ++q)
-+          c[i][q] = cn[i][q];
-+      }
++      __syncthreads();
 +    }
-+    __syncthreads();
 +  }
 +}
 +
-+// grid.x = (ff / 128) * items.
++// grid.x = (ff / 128) * items. Writes compact f16 down inputs into gate_part.
 +template<int NB>
 +__global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
 +    I4rExpertArgs a) {
@@ -3932,49 +4173,55 @@ index 00000000..d043cfd3
 +    rows.codes[i] = w.codes;
 +    rows.scales[i] = w.scales;
 +  }
-+  const int st = tid >> 2, c0 = (tid & 3) * 32;
-+  const __half* xr =
++  const int st = tid >> 2, t4 = tid & 3;
++  const I8Block* xr =
 +      st < it.n_tok
-+          ? a.xr + std::size_t(a.group_slots[it.first + st] / a.used) * NB * 128
++          ? reinterpret_cast<const I8Block*>(a.xr) +
++                std::size_t(a.group_slots[it.first + st] / a.used) * NB
 +          : nullptr;
 +  v8f acc[2][4];
 +  PromptWalk<NB>(
 +      s, rows, acc, it.n_groups,
 +      [&](int b) {
-+        std::array<u32x4, 4> v{};
-+        if (xr != nullptr)
-+#pragma unroll
-+          for (int q = 0; q < 4; ++q)
-+            v[q] = *reinterpret_cast<const u32x4*>(xr + b * 128 + c0 + 8 * q);
-+        return v;
++        I8Fetch f{};
++        if (xr != nullptr) {
++          const I8Block& blk = xr[b];
++          const u32x4* src =
++              reinterpret_cast<const u32x4*>(blk.q + t4 * 32);
++          f.v[0] = src[0];
++          f.v[1] = src[1];
++          if (t4 == 0) {
++            f.sx = blk.scale;
++            f.bx = blk.bias;
++          }
++        }
++        return f;
 +      },
-+      [&](int buf, const std::array<u32x4, 4>& v) {
-+        __builtin_memcpy(&s.b[buf][st][c0], v.data(), 64);
-+      });
-+  // The partials pass through LDS 32 tokens at a time (element k of lane l
-+  // is row 2k + l / 16 of its row tile, token l % 16), then one wave per
-+  // token finishes its 128-row tile as the decode finisher does.
++      [&](int buf, const I8Fetch& f) { PutSwizzled(s, buf, st, t4, f); });
++  // Epilogue passes 16 tokens at a time through LDS (16 * 260 * 4 = 16,640 B,
++  // fitting inside 17,408 B PromptLds), then writes compact I8Block gate_part.
 +  constexpr int kPart = 260;
 +  float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
++  I8Block* gate_out = reinterpret_cast<I8Block*>(a.gate_part);
 +#pragma unroll 1
-+  for (int half = 0; half * 32 < it.n_tok; ++half) {
-+    if (half > 0)
-+      __syncthreads();
++  for (int grp = 0; grp < it.n_groups; ++grp) {
++    __syncthreads();
++    const int t_in = lane & 15;
 +#pragma unroll
-+    for (int i = 0; i < 2; ++i)
++    for (int i = 0; i < 2; ++i) {
 +#pragma unroll
 +      for (int j = 0; j < 4; ++j) {
-+        if ((j >> 1) != half)
++        if (j != grp)
 +          continue;
-+        const int t = (j & 1) * 16 + (lane & 15);
 +#pragma unroll
 +        for (int k = 0; k < 8; ++k)
-+          xs[t][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] = acc[i][j][k];
++          xs[t_in][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] = acc[i][j][k];
 +      }
++    }
 +    __syncthreads();
++    const int n_t = min(16, it.n_tok - 16 * grp);
 +#pragma unroll 1
-+    for (int t = wave; t < min(32, it.n_tok - 32 * half);
-+         t += kThreads / kWave) {
++    for (int t = wave; t < n_t; t += kThreads / kWave) {
 +      float g[4], u[4];
 +#pragma unroll
 +      for (int j = 0; j < 4; ++j) {
@@ -3990,17 +4237,16 @@ index 00000000..d043cfd3
 +               At(a.su_down, i);
 +      }
 +      Fwht128Wave(g);
-+      float* gp = a.gate_part +
-+                  std::size_t(a.group_slots[it.first + 32 * half + t]) * a.ff +
-+                  tile * 128;
-+#pragma unroll
-+      for (int j = 0; j < 4; ++j)
-+        gp[lane + 32 * j] = g[j];
++      I8Block* gp =
++          gate_out +
++          std::size_t(a.group_slots[it.first + 16 * grp + t]) * tiles + tile;
++      StoreI8Block(gp, g);
 +    }
 +  }
 +}
 +
-+// grid.x = (hidden / 256) * items. Writes each slot's output.
++// grid.x = (hidden / 256) * items. Reads compact f16 gate_part, writes each
++// slot's output.
 +template<int NB>
 +__global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
 +  __shared__ __attribute__((aligned(16))) PromptLds s;
@@ -4017,55 +4263,100 @@ index 00000000..d043cfd3
 +    rows.codes[i] = w.codes;
 +    rows.scales[i] = w.scales;
 +  }
-+  const int st = tid >> 2, c0 = (tid & 3) * 32;
-+  const float* din =
++  const int st = tid >> 2, t4 = tid & 3;
++  const I8Block* din =
 +      st < it.n_tok
-+          ? a.gate_part + std::size_t(a.group_slots[it.first + st]) * NB * 128
++          ? reinterpret_cast<const I8Block*>(a.gate_part) +
++                std::size_t(a.group_slots[it.first + st]) * NB
 +          : nullptr;
 +  v8f acc[2][4];
 +  PromptWalk<NB>(
 +      s, rows, acc, it.n_groups,
 +      [&](int b) {
-+        std::array<float4, 8> v{};
-+        if (din != nullptr)
-+#pragma unroll
-+          for (int q = 0; q < 8; ++q)
-+            v[q] = reinterpret_cast<const float4*>(din + b * 128 + c0)[q];
-+        return v;
-+      },
-+      [&](int buf, const std::array<float4, 8>& v) {
-+        _Float16 h[32];
-+#pragma unroll
-+        for (int q = 0; q < 8; ++q) {
-+          h[4 * q] = static_cast<_Float16>(v[q].x);
-+          h[4 * q + 1] = static_cast<_Float16>(v[q].y);
-+          h[4 * q + 2] = static_cast<_Float16>(v[q].z);
-+          h[4 * q + 3] = static_cast<_Float16>(v[q].w);
++        I8Fetch f{};
++        if (din != nullptr) {
++          const I8Block& blk = din[b];
++          const u32x4* src =
++              reinterpret_cast<const u32x4*>(blk.q + t4 * 32);
++          f.v[0] = src[0];
++          f.v[1] = src[1];
++          if (t4 == 0) {
++            f.sx = blk.scale;
++            f.bx = blk.bias;
++          }
 +        }
-+        __builtin_memcpy(&s.b[buf][st][c0], h, 64);
-+      });
++        return f;
++      },
++      [&](int buf, const I8Fetch& f) { PutSwizzled(s, buf, st, t4, f); });
++  // Epilogue passes 16 tokens at a time through LDS (16 * 260 * 4 = 16,640 B,
++  // fitting inside 32 KB PromptLds) so writes to down_part are coalesced f16
++  // instead of 16-way random-slot stride-2 FP32 scatter stores.
++  constexpr int kPart = 260;
++  float (*xs)[kPart] = reinterpret_cast<float (*)[kPart]>(&s.b[0][0][0]);
++  _Float16* down_out = reinterpret_cast<_Float16*>(a.down_part);
++#pragma unroll 1
++  for (int grp = 0; grp < it.n_groups; ++grp) {
++    __syncthreads();
++    const int t_in = lane & 15;
 +#pragma unroll
-+  for (int i = 0; i < 2; ++i)
++    for (int i = 0; i < 2; ++i) {
 +#pragma unroll
-+    for (int j = 0; j < 4; ++j) {
-+      const int t = j * 16 + (lane & 15);
-+      if (t >= it.n_tok)
-+        continue;
-+      float* p = a.down_part +
-+                 std::size_t(a.group_slots[it.first + t]) * a.hidden +
-+                 tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
++      for (int j = 0; j < 4; ++j) {
++        if (j != grp)
++          continue;
 +#pragma unroll
-+      for (int k = 0; k < 8; ++k)
-+        p[2 * k] = acc[i][j][k];
++        for (int k = 0; k < 8; ++k)
++          xs[t_in][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] = acc[i][j][k];
++      }
 +    }
++    __syncthreads();
++    const int n_t = min(16, it.n_tok - 16 * grp);
++#pragma unroll 1
++    for (int t = wave; t < n_t; t += kThreads / kWave) {
++      half2_t* dp = reinterpret_cast<half2_t*>(
++          down_out +
++          std::size_t(a.group_slots[it.first + 16 * grp + t]) * a.hidden +
++          tile * kTileRows);
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        const int idx = (lane + 32 * k) * 2;
++        dp[lane + 32 * k] = half2_t{static_cast<_Float16>(xs[t][idx]),
++                                    static_cast<_Float16>(xs[t][idx + 1])};
++      }
++    }
++  }
 +}
 +
-+// One wave per (token, 128-row tile), as the decode combine.
++// One wave per (token, 128-row tile): reads compact coalesced f16 down_part
++// written by DownPromptKernel (cached loads, half the bandwidth).
 +__global__ __launch_bounds__(256) void CombineKernel(I4rExpertArgs a,
 +                                                     int total) {
 +  const int w = blockIdx.x * 8 + threadIdx.x / kWave;
-+  if (w < total)
-+    Combine(a, w / (a.hidden / 128), w % (a.hidden / 128));
++  if (w >= total)
++    return;
++  const int tiles = a.hidden / 128;
++  const int token = w / tiles, tile = w % tiles;
++  const int lane = threadIdx.x & (kWave - 1);
++  const _Float16* down_in = reinterpret_cast<const _Float16*>(a.down_part);
++  float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  for (std::uint32_t e = 0; e < a.used; ++e) {
++    const std::size_t sl = std::size_t(token) * a.used + e;
++    const _Float16* p = down_in + sl * a.hidden + tile * 128;
++    const float wt = a.weights[sl];
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++      sum[j] = fmaf(wt, static_cast<float>(p[lane + 32 * j]), sum[j]);
++  }
++  Fwht128Wave(sum);
++  const float gate =
++      Sigmoid(a.shared_gate[std::size_t(token) * a.shared_gate_stride]);
++  const std::size_t base = std::size_t(token) * a.hidden + tile * 128;
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    const int i = lane + 32 * j;
++    a.out[base + i] = fmaf(gate, a.shared_out[base + i],
++                           sum[j] * At(a.sv_down, tile * 128 + i));
++  }
 +}
 +
 +#define GUFO_I4R_LAUNCH(kernel, blocks, grid, a, stream) \
@@ -4175,10 +4466,10 @@ index 00000000..d043cfd3
 +}  // namespace gufo::models::qwen4exp::rocm
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp b/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp
 new file mode 100644
-index 00000000..96966a82
+index 00000000..3d4360df
 --- /dev/null
 +++ b/src/families/qwen/qwen4exp_engine/rocm/i4r_experts.hpp
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,77 @@
 +#ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_
 +#define GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_
 +
@@ -4228,6 +4519,7 @@ index 00000000..96966a82
 +  int2* group_items;            ///< [I4rPromptItems(slots, n_experts)]
 +  std::int32_t* group_n_items;  ///< [1]
 +  __half* xr;                   ///< [n_tokens][hidden]
++  const __half* x_half;         ///< optional [n_tokens][hidden] F16 input copy
 +};
 +
 +/// Batches wider than verify take the prompt-pass kernels.
@@ -4299,7 +4591,7 @@ index 24e3a4d2..fdde8650 100644
  /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
  /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
 diff --git a/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp b/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp
-index 15fb7429..b4057bdf 100644
+index 15fb7429..dec8f3cd 100644
 --- a/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp
 +++ b/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp
 @@ -422,11 +422,13 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
@@ -4655,7 +4947,29 @@ index 15fb7429..b4057bdf 100644
          }
          if constexpr (kRegisterWeights) {
            __builtin_memcpy(&own_a_lo[p], &h[0], 32);
-@@ -2596,6 +2757,29 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
+@@ -2313,12 +2474,17 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
+         projection_head < gated_rows && (projection_head % 2) == 1;
+     const unsigned head = projection_head < gated_rows ? projection_head / 2
+                                                        : projection_head % 2;
+-#pragma unroll
++#pragma unroll 1
+     for (int j = 0; j < kWaveTokTiles; ++j) {
+ #pragma unroll
+-      for (int l = 0; l < 8; ++l) {
+-        tile[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
+-        tile[sub_lane * stride + 16 + 2 * l + half_id] = acc[1][j][l];
++      for (int jj = 0; jj < kWaveTokTiles; ++jj) {
++        if (jj != j)
++          continue;
++#pragma unroll
++        for (int l = 0; l < 8; ++l) {
++          tile[sub_lane * stride + 2 * l + half_id] = acc[0][jj][l];
++          tile[sub_lane * stride + 16 + 2 * l + half_id] = acc[1][jj][l];
++        }
+       }
+       __syncthreads();
+ #pragma unroll
+@@ -2596,6 +2762,29 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
    }
  }
  
@@ -4685,7 +4999,7 @@ index 15fb7429..b4057bdf 100644
  bool AttentionF16Gemm(const void* weights, const __half* input,
                        const float* q_gamma, const float* k_gamma, float* query,
                        float* gate, __half* keys, __half* values,
-@@ -2603,38 +2787,36 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
+@@ -2603,38 +2792,36 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                        float theta, float eps, std::uint32_t heads,
                        std::uint32_t hidden, hipStream_t stream,
                        const qwen::vision::DeviceRope* rope,
@@ -4741,7 +5055,7 @@ index 15fb7429..b4057bdf 100644
    return true;
  }
  
-@@ -2696,6 +2878,16 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
+@@ -2696,6 +2883,16 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                     std::size_t m, std::size_t k, hipStream_t stream) {
    if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
      return false;
@@ -4758,7 +5072,7 @@ index 15fb7429..b4057bdf 100644
    hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,
                                           false, false, true>),
                       dim3((batch + 127) / 128, (m + 63) / 64), dim3(kThreads),
-@@ -2807,42 +2999,119 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
+@@ -2807,42 +3004,119 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
    return true;
  }
  
@@ -4899,6 +5213,18 @@ index 15fb7429..b4057bdf 100644
    hipLaunchKernelGGL(
        SsmConvBoundaryKernel,
        dim3(Blocks(channels / 4), (n_tokens + kSsmProjectionTileTokens - 1) /
+diff --git a/src/families/qwen/qwen4exp_engine/stages.hpp b/src/families/qwen/qwen4exp_engine/stages.hpp
+index 1f971768..1d64256d 100644
+--- a/src/families/qwen/qwen4exp_engine/stages.hpp
++++ b/src/families/qwen/qwen4exp_engine/stages.hpp
+@@ -96,6 +96,7 @@ struct MoeScratch {
+   std::int32_t* rows_token;
+   std::int32_t* rows_slot;
+   std::int32_t* routed_tiles;  ///< device tile map ((expert | tile << 16))
++  const void* x_half{nullptr}; ///< optional [n_tokens][hidden] F16 input copy
+ };
+ 
+ /// The routing a MoE FFN runs after: router logits, top-k ids and weights.
 diff --git a/src/families/qwen/qwen4exp_engine/weight_source.cpp b/src/families/qwen/qwen4exp_engine/weight_source.cpp
 index 14d5769b..3ee661b6 100644
 --- a/src/families/qwen/qwen4exp_engine/weight_source.cpp
@@ -4945,7 +5271,7 @@ index 14d5769b..3ee661b6 100644
  
  }  // namespace
 diff --git a/src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp b/src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp
-index 87415e6a..c286f444 100644
+index 87415e6a..9822c7de 100644
 --- a/src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp
 +++ b/src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp
 @@ -296,6 +296,7 @@ static constexpr __device__ vec_dot_q_hip_t get_vec_dot_q_hip(ggml_type type) {
@@ -4999,16 +5325,16 @@ index 87415e6a..c286f444 100644
 +      const int kby = kbx * (QK_K / QK8_1);
 +      const Q4MoeFragment wu(weights, row_offset + kbx, kqs);
 +      const Q4MoeFragment wg(gate, row_offset + kbx, kqs);
-+#pragma unroll
+ #pragma unroll
+-    for (int j = 0; j < ncols_dst; ++j)
+-      sum[j] = w.Accumulate(sum[j], input + j * stride_col_y + kby, kqs);
 +      for (int j = 0; j < ncols_dst; ++j) {
 +        const block_q8_1* xj = input + j * stride_col_y + kby;
 +        sum[j] = wu.Accumulate(sum[j], xj, kqs);
 +        sum_g[j] = wg.Accumulate(sum_g[j], xj, kqs);
 +      }
 +    }
- #pragma unroll
--    for (int j = 0; j < ncols_dst; ++j)
--      sum[j] = w.Accumulate(sum[j], input + j * stride_col_y + kby, kqs);
++#pragma unroll
 +    for (int j = 0; j < ncols_dst; ++j) {
 +      sum[j] = warp_reduce_sum<32>(sum[j]);
 +      sum_g[j] = warp_reduce_sum<32>(sum_g[j]);
@@ -5237,7 +5563,125 @@ index 87415e6a..c286f444 100644
      }
    }
  #pragma unroll
-@@ -1228,7 +1300,8 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+@@ -931,6 +1003,95 @@ __launch_bounds__(32, 1) static __global__
+   }
+ }
+ 
++// Multi-wave Q6_K dense projection for 9..32 rows: each wave handles up to 8
++// rows while sharing the same Q6_K weight row in L1 cache, avoiding repeated
++// passes over the 417 MB output head at C2-C4.
++template<int waves>
++__launch_bounds__(32 * waves, 1) static __global__
++    void mul_mat_vec_q6k_dense_batch(const void* __restrict__ weights,
++                                     const block_q8_1* __restrict__ input,
++                                     float* __restrict__ output,
++                                     const uint32_t ncols_x,
++                                     const uint32_t nrows_x,
++                                     const uint32_t stride_col_y,
++                                     const uint32_t total_tokens) {
++  constexpr int qi = QI6_K;
++  constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
++  constexpr int blocks_per_iter = vdr * 32 / qi;
++  const int wave = threadIdx.x / 32;
++  const int lane = threadIdx.x & 31;
++  const uint32_t col0 = static_cast<uint32_t>(wave) * 8u;
++  if (col0 >= total_tokens)
++    return;
++  const uint32_t count =
++      (total_tokens - col0) < 8u ? (total_tokens - col0) : 8u;
++  const int row = blockIdx.x;
++  const int blocks_per_row = ncols_x / QK_K;
++  const int row_offset = row * blocks_per_row;
++  const int iqs = vdr * (lane % (qi / vdr));
++  const int iqs_mod = iqs % QI8_1;
++  const int bq8_offset =
++      2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
++  const int scale_offset =
++      (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
++  const int qh_idx =
++      (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4);
++  const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
++  const int kbx0 = lane / (qi / vdr);
++  float sum[8] = {};
++  if (kbx0 < blocks_per_row) {
++    const auto* wbase = static_cast<const block_q6_K*>(weights) + row_offset;
++    Q6DenseFrag cur(wbase + kbx0, iqs, qh_idx, vh_shift, scale_offset);
++    for (int kbx = kbx0; kbx < blocks_per_row; kbx += blocks_per_iter) {
++      const int next_kbx = kbx + blocks_per_iter;
++      const bool has_next = next_kbx < blocks_per_row;
++      Q6DenseFrag nxt(wbase + (has_next ? next_kbx : kbx), iqs, qh_idx,
++                      vh_shift, scale_offset);
++      const int kby = kbx * (QK_K / QK8_1);
++      int vi[QR6_K];
++#pragma unroll
++      for (int i = 0; i < QR6_K; ++i) {
++        const int vil = (cur.vl >> (4 * i)) & 0x0F0F0F0F;
++        const int vih = ((cur.vh >> (4 * i)) << 4) & 0x30303030;
++        vi[i] = __vsubss4((vil | vih), 0x20202020);
++      }
++      if (count == 8u) {
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          const block_q8_1* bq8_1 =
++              input + (col0 + static_cast<uint32_t>(j)) * stride_col_y + kby;
++          float sumf = 0.0f;
++#pragma unroll
++          for (int i = 0; i < QR6_K; ++i) {
++            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs_mod);
++            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
++            sumf += d8 * (ggml_hip_dp4a(vi[i], u, 0) * cur.sc[i]);
++          }
++          sum[j] += cur.d * sumf;
++        }
++      } else {
++        for (uint32_t j = 0; j < count; ++j) {
++          const block_q8_1* bq8_1 = input + (col0 + j) * stride_col_y + kby;
++          float sumf = 0.0f;
++#pragma unroll
++          for (int i = 0; i < QR6_K; ++i) {
++            const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs_mod);
++            const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
++            sumf += d8 * (ggml_hip_dp4a(vi[i], u, 0) * cur.sc[i]);
++          }
++          sum[j] += cur.d * sumf;
++        }
++      }
++      cur = nxt;
++    }
++  }
++  for (uint32_t j = 0; j < count; ++j) {
++    sum[j] = warp_reduce_sum<32>(sum[j]);
++    if (lane == 0)
++      output[(col0 + j) * nrows_x + row] = sum[j];
++  }
++}
++
+ template<int tokens>
+ static void launch_q6k(const void* weights, const block_q8_1* input,
+                        float* output, int k, int rows, int input_stride,
+@@ -948,7 +1109,20 @@ void mul_mat_vec_q6k_dense_dispatch(const void* weights,
+                                     const block_q8_1* input, float* output,
+                                     int k, int rows, int tokens,
+                                     int input_stride, hipStream_t stream) {
+-  GGML_ASSERT(k % QK_K == 0 && rows > 0 && tokens >= 1 && tokens <= 8);
++  GGML_ASSERT(k % QK_K == 0 && rows > 0 && tokens >= 1 && tokens <= 32);
++  if (tokens > 8) {
++    if (tokens <= 16) {
++      mul_mat_vec_q6k_dense_batch<2><<<rows, 64, 0, stream>>>(
++          weights, input, output, k, rows, input_stride, tokens);
++    } else if (tokens <= 24) {
++      mul_mat_vec_q6k_dense_batch<3><<<rows, 96, 0, stream>>>(
++          weights, input, output, k, rows, input_stride, tokens);
++    } else {
++      mul_mat_vec_q6k_dense_batch<4><<<rows, 128, 0, stream>>>(
++          weights, input, output, k, rows, input_stride, tokens);
++    }
++    return;
++  }
+   switch (tokens) {
+     case 1: launch_q6k<1>(weights, input, output, k, rows, input_stride, stream); break;
+     case 2: launch_q6k<2>(weights, input, output, k, rows, input_stride, stream); break;
+@@ -1228,7 +1402,8 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
      GGML_ASSERT(!dst_slots ||
                  (down_view &&
                   (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
@@ -5247,7 +5691,7 @@ index 87415e6a..c286f444 100644
      switch (type) {
          case GGML_TYPE_Q5_1:
            // Down projection slots have independent inputs. Wider row tiles
-@@ -1261,6 +1334,12 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+@@ -1261,6 +1436,12 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                                            experts_used, input_stride, stream);
              break;
          case GGML_TYPE_Q4_K:
@@ -5260,7 +5704,7 @@ index 87415e6a..c286f444 100644
              launch_moe<GGML_TYPE_Q4_K>(weights, input, ids, output, k, rows, tokens,
                                            experts_used, input_stride, stream);
              break;
-@@ -1274,6 +1353,16 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
+@@ -1274,6 +1455,16 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
              launch_moe<GGML_TYPE_Q5_K>(weights, input, ids, output, k, rows, tokens,
                                            experts_used, input_stride, stream);
              break;
@@ -5277,7 +5721,7 @@ index 87415e6a..c286f444 100644
          default: GGML_ABORT("unsupported vector weight format");
      }
  }
-@@ -1285,11 +1374,12 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
+@@ -1285,11 +1476,12 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                             hipStream_t stream) {
    GGML_ASSERT(tokens > 0 && tokens <= MMVQ_MAX_ROUTED_BATCH);
    if (tokens > MMVQ_MAX_BATCH_SIZE) {
@@ -5546,7 +5990,7 @@ index 01126f48..d899ba72 100644
 +
  }
 diff --git a/src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.hip.cpp b/src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.hip.cpp
-index e39342a3..68a8ba43 100644
+index e39342a3..69689eee 100644
 --- a/src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.hip.cpp
 +++ b/src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.hip.cpp
 @@ -362,7 +362,8 @@ static int moe_vector_projection(int weight_type, const void* W,
@@ -5583,7 +6027,7 @@ index e39342a3..68a8ba43 100644
        (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
    // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
    // single-token expert groups) and room for every slot in each list.
-@@ -525,11 +528,29 @@ extern "C" int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8,
+@@ -525,15 +528,33 @@ extern "C" int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8,
      return -1;
    }
    const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
@@ -5614,6 +6058,11 @@ index e39342a3..68a8ba43 100644
  extern "C" int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8,
                                             float* out_f32, int M, int N, int K,
                                             hipStream_t stream) {
+-  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 8 || K <= 0 ||
++  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 32 || K <= 0 ||
+       K % QK_K != 0) {
+     fprintf(stderr,
+             "qwen4exp_mmq_q6_K_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M,
 @@ -619,6 +640,15 @@ extern "C" int qwen4exp_mmq_q5_K_moe_raw(
                                              nullptr, nullptr);
  }

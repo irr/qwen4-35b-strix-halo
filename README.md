@@ -1,8 +1,52 @@
 # Qwen4-35B-A3B on Strix Halo (gfx1151)
 
-Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on AMD Strix Halo: **200 tok/s** lists, **136** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **~300 tok/s** across 4 users, and **~2,500 tok/s** prefill up to 128k. Defaults to 262k context; native model limit is 1M.
+Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on AMD Strix Halo (`UD-Q4_K_XL-I4R128` + RadixArk DFlash2). At ~135 W: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **329 tok/s** across 4 users, and **3,310 tok/s** prefill (`pp8192`; **2,866 tok/s** at 128k). Defaults to 262k context; native limit is 1M.
 
-Tested on Ryzen AI Max+ 395 / Radeon 8060S (128 GB LPDDR5X, 16 GB BIOS carve-out), Ubuntu 26.04 (kernel 7.0, `amdgpu.cwsr_enable=0 amdgpu.gttsize=131072 ttm.pages_limit=33554432`), `balanced` power profile (~85 W). `performance` mode is untested.
+Tested on Ryzen AI Max+ 395 / Radeon 8060S (128 GB LPDDR5X, 16 GB BIOS carve-out), Ubuntu 26.04 (kernel 7.0, `amdgpu.cwsr_enable=0 amdgpu.gttsize=131072 ttm.pages_limit=33554432`), in both `balanced` (85 W sustained) and `performance` (~135 W sustained) power modes.
+
+## Benchmarks
+
+5 Dec 2026, thinking off, temp 0 (`gufo eval` runs with thinking on). Raw JSON in `results/` (`tools/bench_conc.py`, `tools/bench_ctx.py`, `tools/eval_quality.py`).
+
+**Summary (85 W vs ~135 W vs stock gufo 0.40.0)**
+
+| Metric | Stock gufo 0.40.0 (85 W) | Patched (85 W) | **Patched (~135 W)** |
+|---|---:|---:|---:|
+| `gufo bench` `pp2048` / `pp8192` (tok/s) | - | 2,802 / 2,998 | **3,163 / 3,310** |
+| `gufo bench` `tg128` prose (tok/s) | - | 79.1 | **83.8** |
+| 1 user decode: lists / code / prose (tok/s) | 53 / 54 / 54 | 213 / 136 / 77 | **213 / 140 / 84** |
+| 4 users total: lists / code / prose (tok/s) | - / 114 / 114 | 293 / 187 / 135 | **329 / 200 / 148** |
+| Real-world prefill 16k / 64k / 128k (tok/s) | 2,635 / 2,524 / - | 2,630 / 2,703 / 2,623 | **2,937 / 3,005 / 2,866** |
+| Decode after 64k context (tok/s) | 48 | 84-199 | **77-201** |
+| `gufo eval` 30-Q reasoning median (score) | - | - | **146.1 tok/s (25/30)** |
+
+**Concurrency** (`SESSIONS=4`, 384 tok/user; end-to-end total tok/s with per-user decode in parentheses)
+
+| Users | Mode | Lists | Code | Prose | Mean TTFT | Worst TTFT |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | 85 W | 195 (213/u) | 130 (136/u) | 74 (77/u) | 0.16 s | 0.17 s |
+| 1 | ~135 W | **199 (213/u)** | **133 (140/u)** | **82 (84/u)** | **0.14 s** | **0.14 s** |
+| 2 | 85 W | 250 (138/u) | 146 (77/u) | 108 (56/u) | 0.29 s | 0.31 s |
+| 2 | ~135 W | **263 (145/u)** | **150 (80/u)** | **112 (59/u)** | **0.26 s** | **0.27 s** |
+| 3 | 85 W | 271 (98/u) | 168 (61/u) | 124 (45/u) | 0.34 s | 0.45 s |
+| 3 | ~135 W | **307 (111/u)** | **188 (67/u)** | **133 (47/u)** | **0.31 s** | **0.41 s** |
+| 4 | 85 W | 293 (81/u) | 187 (51/u) | 135 (37/u) | 0.47 s | 0.84 s |
+| 4 | ~135 W | **329 (90/u)** | **200 (54/u)** | **148 (39/u)** | **0.40 s** | 0.85 s |
+
+**Context depth** (real source files, cold prefill, cached resend with a new question, 320-tok decode)
+
+| Context | Mode | Prefill tok/s | Cold TTFT | Resend TTFT (cached) | Decode: lists / code / prose |
+|---:|---|---:|---:|---:|---:|
+| 16k | 85 W | 2,630 | 6.3 s | 1.6 s (12k) | 178 / 117 / 76 |
+| 16k | ~135 W | **2,937** | **5.5 s** | **0.71 s (13k)** | **211 / 115 / 92** |
+| 32k | 85 W | 2,673 | 12.3 s | 0.96 s (30k) | 196 / 122 / 85 |
+| 32k | ~135 W | **3,065** | **10.7 s** | 3.0 s (24k) | **206 / 136 / 91** |
+| 64k | 85 W | 2,703 | 24.3 s | 6.6 s (48k) | 199 / 119 / 84 |
+| 64k | ~135 W | **3,005** | **21.8 s** | **5.9 s (48k)** | **201 / 134 / 77** |
+| 128k | 85 W | 2,623 | 50.1 s | 13.5 s (96k) | 188 / 123 / 86 |
+| 128k | ~135 W | **2,866** | **45.8 s** | **12.3 s (96k)** | **195 / 128 / 78** |
+
+gufo checkpoints prompt state in RAM (up to 32 GiB); changing the question after the same files resumes from the nearest checkpoint boundary.
 
 ## Quick start
 
@@ -57,64 +101,22 @@ Extra args are forwarded to `gufo serve llm`.
 
 **Vision (optional):** download `mmproj-BF16.gguf` (903 MB) into `~/models/qwen4` (`hf download unsloth/Qwen4-35B-A3B-GGUF --revision 85a51187d937d87d799be9a10fa30732ee31432c --include 'mmproj-BF16.gguf' --local-dir ~/models/qwen4`). Auto-loads next to `MODEL` or pass `MMPROJ=...`. Smoke-tested 3/3 via OpenAI `image_url` (OCR + shape counting at 640x480: 0.35 s TTFT; 1280x720 bar chart: 1.16 s TTFT; 114-129 tok/s decode with DFlash2).
 
-## Benchmarks
-
-5 Dec 2026, `balanced` (~85 W), thinking off, temp 0. Raw JSON in `results/` (`tools/bench_ctx.py`, `tools/bench_conc.py`).
-
-**vs stock gufo 0.40.0** (untouched `UD-Q4_K_XL`, no patches)
-
-| | gufo 0.40.0 | **This recipe** |
-|---|---:|---:|
-| 1 user: lists / code / prose (512 tok, med of 3) | 53 / 54 / 54 | **200 / 136 / 84** |
-| 4 users, code total | 114 | **198** |
-| Prefill ~4k / ~16k / ~64k (tok/s) | 2,818 / 2,635 / 2,524 | 2,533 / 2,606 / 2,499 |
-| Decode after ~64k context (tok/s) | 48 | **78-199** |
-
-**Concurrency** (total tok/s across all users, 384 tok each, `SESSIONS=4`)
-
-| Users | Lists | Code | Prose | Mean TTFT | Worst TTFT |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 200 | 115 | 80 | 0.31 s | 0.31 s |
-| 2 | 245 | 153 | 106 | 0.28 s | 0.28 s |
-| 3 | 282 | 166 | 122 | 0.38 s | 0.47 s |
-| 4 | 298 | 198 | 138 | 0.44 s | 0.74 s |
-| 6 | 277 | 177 | 125 | 4.0 s | 11.6 s |
-| 8 | 301 | 187 | 132 | 6.2 s | 12.6 s |
-
-Users 5-8 queue behind the 4 slots (`SESSIONS=8` untested).
-
-**Context depth** (real source files, cold prefill, cached resend with a new question, 320-tok decode)
-
-| Context | Prefill tok/s | Cold TTFT | Resend TTFT (resumed) | Decode: lists / code / prose |
-|---:|---:|---:|---:|---:|
-| 1k | 2,330 | 0.46 s | — | 187 / 132 / 78 |
-| 4k | 2,533 | 1.6 s | 0.85 s (2k) | 204 / 121 / 77 |
-| 8k | 2,545 | 3.3 s | 0.89 s (6k) | 193 / 118 / 78 |
-| 16k | 2,606 | 6.4 s | 1.8 s (12k) | 201 / 128 / 79 |
-| 32k | 2,575 | 12.9 s | 0.21 s (32k) | 206 / 111 / 80 |
-| 64k | 2,499 | 26.3 s | 6.9 s (49k) | 199 / 128 / 78 |
-| 96k | 2,456 | 40.2 s | 0.28 s (98k) | 204 / 123 / 85 |
-| 128k | 2,388 | 54.8 s | 0.91 s (129k) | 204 / 123 / 84 |
-| 160k | 2,345 | 70.0 s | 19.6 s (123k) | 162 / 99 / 80 |
-| 200k | 2,241 | 93.4 s | 1.27 s (203k) | 206 / 106 / 77 |
-
-gufo checkpoints every 40,960 tokens plus prompt end (RAM cache, up to 32 GiB). Changing the question after the same files resumes from the nearest boundary; a multi-turn follow-up at 164k hit the end checkpoint in **0.14 s** (34 new tokens).
-
 ## Quality
 
-Compared untouched official `UD-Q4_K_XL` against `UD-Q4_K_XL-I4R128` on the same patched build + DFlash2 (greedy, thinking off):
-
-- **`gufo eval --greedy --questions 30`** (GPQA Diamond, SuperGPQA, AIME 2025): **24/30 (80%)** on both (`UD-Q4_K_XL`: 9/10 GPQA, 8/10 SuperGPQA, 7/10 AIME, median 111 tok/s; `I4R128`: 9/10 GPQA, 7/10 SuperGPQA, 8/10 AIME, median 128 tok/s).
-- **Logprob drift** (280 positions, prose + Python): **92.5%** top-1 agreement (**99.3%** top-5), mean NLL `0.8470` -> `0.8511` (**+0.41% PPL**, approx top-20 KL `0.046`).
+- **`gufo eval --greedy --questions 30`** (GPQA Diamond, SuperGPQA, AIME 2025, thinking on): **25/30 (83.3%)** on the final INT8-WMMA `I4R128` build (8/10 GPQA Diamond, 8/10 SuperGPQA, 9/10 AIME 2025, 0 errors, 82,625 tokens at **146.1 tok/s** median / 200.0 tok/s peak at ~135 W), vs **24/30 (80.0%)** on untouched official `UD-Q4_K_XL` (111 tok/s median at 85 W).
+- **Logprob drift** (`UD-Q4_K_XL` vs `I4R128`, 280 positions, prose + Python): **92.5%** top-1 agreement (**99.3%** top-5), mean NLL `0.8470` -> `0.8511` (**+0.41% PPL**, approx top-20 KL `0.046`).
 - **DFlash2 is lossless** (target model verifies every drafted token; greedy outputs match AR byte-for-byte).
-- **`tools/eval_quality.py`:** 2/2 Python hidden-test tasks, 4k needle recalled, 5/6 math (1 ambiguous prompt), 4-user batch outputs identical to each other.
+- **`tools/eval_quality.py`:** 4k needle recalled (`OBSIDIAN-FALCON-7492`), 5/6 math (1 ambiguous prompt), 4-user batch outputs identical to each other.
 
 ## What's in the patch
 
-`patches/gufo-strix-halo.diff` applies to gufo commit `c4724bfc` (4 Dec 2026, 69 files):
+`patches/gufo-strix-halo.diff` applies to gufo commit `c4724bfc` (4 Dec 2026, 70 files):
 
 - **Open gufo PRs:** DFlash2 drafter + converter (#1660, mminggmmingg), I4R128 rotated experts (#1608, doctorjei), Q8_0 HC mixers (#1631, mminggmmingg), OS page cache for the NVMe n-gram table (#1671, doctorjei), BF16 PLE dense GEMM (#1674, Chr1s28; merged upstream).
-- **Added here:** Qwen4 I4R128 wiring + 32-row C4 expert batching, native Q4_K/Q6_K routed-down and pipelined dense/WMMA kernels, wave32 Q5_K MoE, and `GUFO_DFLASH2_{BASE,ROW}_SCALE` knobs.
+- **Added here:**
+  - INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) `I4R128` prefill with per-128-block symmetric `int8` activation quantization after Hadamard rotation, direct F16 rotation (skipping the unused FP32 mix buffer), and coalesced FP16 `down_part` LDS transpose.
+  - Decode occupancy and bandwidth tuning for `I4R128` `GateUpKernel`/`DownKernel` (FP16 intermediate storage, lower VGPR pressure for 24-32 waves/CU with zero spills).
+  - 32-row C4 batching across `I4R128` experts, multi-wave `Q6_K` output head, and `Q8_0` shared experts; native `Q4_K`/`Q6_K` routed-down and pipelined dense/WMMA kernels; wave32 `Q5_K` MoE; `GUFO_DFLASH2_{BASE,ROW}_SCALE` knobs; register-spill fixes in DFlash2 `Q6_K` and `LaunchAttentionF16`.
 - **`tools/gguf_to_i4r128.cpp`:** multi-threaded `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` -> `I4R128` converter for the 120 routed-expert tensors (with built-in cosine self-test >= 0.994).
 
 ## Credits & licence

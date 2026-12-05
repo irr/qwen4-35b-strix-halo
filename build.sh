@@ -30,13 +30,14 @@ if [[ ! -d "${GUFO_DIR}/.git" ]]; then
 fi
 cd "${GUFO_DIR}"
 # The patches become one local commit on top of the pinned one, so the build records a revision.
-if [[ "$(git log -1 --format=%s 2>/dev/null)" != "strix-halo patches" ]] \
-   || [[ "$(git rev-parse HEAD~1)" != "${GUFO_COMMIT}" ]]; then
+PATCH_SHA="$(sha256sum "${PATCH}" | cut -c1-12)"
+if [[ "$(git log -1 --format=%s 2>/dev/null)" != "strix-halo patches ${PATCH_SHA}" ]] \
+   || [[ "$(git rev-parse HEAD~1 2>/dev/null)" != "${GUFO_COMMIT}" ]]; then
     [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "${GUFO_DIR} has local changes; use a clean clone" >&2; exit 1; }
     git fetch --quiet origin "${GUFO_COMMIT}" 2>/dev/null || true
     git checkout --quiet --detach "${GUFO_COMMIT}"
     git apply --index "${PATCH}"
-    git -c user.name=strix-halo -c user.email=strix-halo@localhost commit --quiet -m "strix-halo patches"
+    git -c user.name=strix-halo -c user.email=strix-halo@localhost commit --quiet -m "strix-halo patches ${PATCH_SHA}"
 fi
 echo "gufo ${GUFO_COMMIT:0:8} + patches -> ${GUFO_DIR}/${BUILD}"
 mkdir -p "${CCACHE}"
