@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 /gufo/
+/models/
 /tools/gguf_to_i4r128
 /llama.cpp/
