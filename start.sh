@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# One-command, idempotent setup + launch of Qwen4-35B-A3B (Unsloth Q8_0 -> I4R128) on Strix Halo.
+# One-command, idempotent setup + launch of Qwen4-35B-A3B on Strix Halo.
+# Serves the no-double-quant Q8_0 -> I4R128 recipe by default, or Unsloth UD-Q4_K_XL -> I4R128 with -q4.
 #
 #   ./start.sh                 # set up anything missing, start attached, wait for /ready, smoke-test
+#   ./start.sh -q4             # same, using the UD-Q4_K_XL source/model instead of Q8_0
 #   ./start.sh --think off     # extra args are forwarded through run.sh to `gufo serve llm`
 #   DETACH=1 ./start.sh        # start detached and return after the smoke test
 #   FORCE_BUILD=1 ./start.sh   # re-run ./build.sh even when the gufo binary already exists
@@ -9,16 +11,18 @@
 #
 # Binding 0.0.0.0 exposes an unauthenticated API; use only on a trusted network.
 #
-# All model artifacts live under ./models:
+# All model artifacts live under ./models (Q8_0 and -q4 caches can coexist):
 #   Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf   downloaded source (~60 GB)
 #   Qwen4-35B-A3B-Q8_0-I4R128.gguf                     converted model (~42.5 GB)
+#   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf  downloaded source with -q4 (~36 GB)
+#   Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf               converted model with -q4 (~31.5 GB)
 #   Qwen4-35B-A3B-Dflash2/                             RadixArk drafter checkpoint
 #   Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf                  converted drafter (~240 MB)
 #   mmproj-BF16.gguf                                   vision projector (~903 MB)
 #
 # Environment:
 #   MODELS           model directory (default ./models)
-#   MODEL / DRAFT / MMPROJ  override individual artifact paths
+#   MODEL / DRAFT / MMPROJ  override individual artifact paths (-q4 overrides MODEL)
 #   FORCE_BUILD      1 reruns build.sh (default 0)
 #   PORT / BIND      listen address (default 8000 / 0.0.0.0)
 #   NAME             container name (default qwen4-strix-halo)
@@ -38,10 +42,43 @@ cd "${HERE}"
 MODELS="${MODELS:-${HERE}/models}"
 HF_REV="${HF_REV:-85a51187d937d87d799be9a10fa30732ee31432c}"
 
+# -q4 selects the UD-Q4_K_XL source; strip it so it is not forwarded to gufo.
+Q4=0
+ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        -q4 | --q4) Q4=1 ;;
+        *) ARGS+=("${arg}") ;;
+    esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+
+# Q8_* name the selected source shards (Q4 mode points them at UD-Q4_K_XL).
 Q8_DIR="${MODELS}/Q8_0"
 Q8_FIRST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
 Q8_LAST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
-MODEL="${MODEL:-${MODELS}/Qwen4-35B-A3B-Q8_0-I4R128.gguf}"
+SRC_INCLUDE='Q8_0/*'
+SRC_LABEL='Q8_0'
+SRC_SIZE_GB=60
+OUT_SIZE_GB=42.5
+FREE_WARN_GB=120
+FREE_NEED_GB=105
+
+if (( Q4 )); then
+    Q8_DIR="${MODELS}/UD-Q4_K_XL"
+    Q8_FIRST="${Q8_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    Q8_LAST="${Q8_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    MODEL="${MODELS}/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf"
+    SRC_INCLUDE='UD-Q4_K_XL/*'
+    SRC_LABEL='UD-Q4_K_XL'
+    SRC_SIZE_GB=36
+    OUT_SIZE_GB=31.5
+    FREE_WARN_GB=80
+    FREE_NEED_GB=70
+else
+    MODEL="${MODEL:-${MODELS}/Qwen4-35B-A3B-Q8_0-I4R128.gguf}"
+fi
+
 DRAFTER_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 DRAFTER_SRC="${MODELS}/Qwen4-35B-A3B-Dflash2"
 DRAFT="${DRAFT:-${MODELS}/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf}"
@@ -108,8 +145,9 @@ mkdir -p "${MODELS}" "${Q8_DIR}"
 
 if [[ ! -s "${MODEL}" || ! -s "${DRAFT}" || ! -s "${MMPROJ}" ]]; then
     avail_kb="$(df -Pk "${MODELS}" | awk 'NR==2 {print $4}')"
-    if [[ -n "${avail_kb}" ]] && (( avail_kb < 125829120 )); then
-        warn "less than 120 GiB free on $(rel "${MODELS}"); the Q8_0 download + conversion needs roughly 105 GiB"
+    min_free_kb=$(( FREE_WARN_GB * 1024 * 1024 ))
+    if [[ -n "${avail_kb}" ]] && (( avail_kb < min_free_kb )); then
+        warn "less than ${FREE_WARN_GB} GiB free on $(rel "${MODELS}"); the ${SRC_LABEL} download + conversion needs roughly ${FREE_NEED_GB} GiB"
     fi
 fi
 
@@ -129,21 +167,21 @@ fi
 
 if [[ ! -s "${MODEL}" ]]; then
     if [[ ! -s "${Q8_FIRST}" || ! -s "${Q8_LAST}" ]]; then
-        log "downloading Unsloth Q8_0 GGUF (~60 GB) into $(rel "${MODELS}")/Q8_0"
+        log "downloading Unsloth ${SRC_LABEL} GGUF (~${SRC_SIZE_GB} GB) into $(rel "${Q8_DIR}")"
         hf_download unsloth/Qwen4-35B-A3B-GGUF --revision "${HF_REV}" \
-            --include 'Q8_0/*' --local-dir "${MODELS}"
+            --include "${SRC_INCLUDE}" --local-dir "${MODELS}"
     else
-        log "Q8_0 shards present"
+        log "${SRC_LABEL} shards present"
     fi
     [[ -s "${Q8_FIRST}" && -s "${Q8_LAST}" ]] \
-        || die "Q8_0 download incomplete: ${Q8_FIRST} and ${Q8_LAST} are required"
+        || die "${SRC_LABEL} download incomplete: ${Q8_FIRST} and ${Q8_LAST} are required"
 else
     log "converted model present: $(rel "${MODEL}")"
-    # make_drafter.sh copies the tokenizer from the first Q8_0 shard.
+    # make_drafter.sh copies the tokenizer from the first source shard.
     if [[ ! -s "${DRAFT}" && ! -s "${Q8_FIRST}" ]]; then
-        log "downloading the first Q8_0 shard (tokenizer source for the drafter)"
+        log "downloading the first ${SRC_LABEL} shard (tokenizer source for the drafter)"
         hf_download unsloth/Qwen4-35B-A3B-GGUF --revision "${HF_REV}" \
-            --include 'Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf' --local-dir "${MODELS}"
+            --include "${SRC_LABEL}/$(basename "${Q8_FIRST}")" --local-dir "${MODELS}"
     fi
 fi
 
@@ -156,7 +194,7 @@ if [[ ! -s "${MODEL}" ]]; then
     fi
 
     partial="${MODEL}.partial"
-    log "converting Q8_0 routed experts to I4R128 (~1 min, ~42.5 GB output)"
+    log "converting ${SRC_LABEL} routed experts to I4R128 (~1 min, ~${OUT_SIZE_GB} GB output)"
     rm -f "${partial}"
     "${CONVERTER}" "${partial}" "${Q8_FIRST}" "${Q8_LAST}"
     mv -f "${partial}" "${MODEL}"
@@ -166,7 +204,7 @@ fi
 # ---------------------------------------------------------------- 4. drafter
 
 if [[ ! -s "${DRAFT}" ]]; then
-    [[ -s "${Q8_FIRST}" ]] || die "first Q8_0 shard missing: ${Q8_FIRST}"
+    [[ -s "${Q8_FIRST}" ]] || die "first ${SRC_LABEL} shard missing: ${Q8_FIRST}"
     log "downloading RadixArk DFlash2 checkpoint into $(rel "${DRAFTER_SRC}")"
     hf_download "${DRAFTER_REPO}" --local-dir "${DRAFTER_SRC}"
 
@@ -205,6 +243,10 @@ READY_URL="http://${PROBE_HOST}:${PORT}/ready"
 is_ready() { curl -sf --max-time 2 "${READY_URL}" >/dev/null 2>&1; }
 container_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${NAME}"; }
 container_state() { docker inspect -f '{{.State.Running}}' "${NAME}" 2>/dev/null || true; }
+container_serves_model() {
+    docker inspect -f '{{join .Config.Cmd " "}}' "${NAME}" 2>/dev/null \
+        | grep -Fq -- "$(basename "${MODEL}")"
+}
 dump_logs() {
     if [[ -n "$(container_state)" ]]; then
         docker logs --tail 50 "${NAME}" 2>&1 || true
@@ -231,11 +273,24 @@ on_signal() { stop_server; exit 130; }
 trap on_signal INT TERM
 trap stop_server EXIT
 
-if is_ready; then
+# A container left over from the other recipe must not be mistaken for this one.
+reuse=0
+if container_running && ! container_serves_model; then
+    log "container ${NAME} is serving a different model; recreating it for $(basename "${MODEL}")"
+    docker rm -f "${NAME}" >/dev/null 2>&1 || true
+fi
+
+if is_ready && container_running; then
     log "server already ready on ${PROBE_HOST}:${PORT}"
+    reuse=1
 elif container_running; then
     log "container ${NAME} already running; waiting for ${READY_URL}"
-else
+    reuse=1
+elif is_ready; then
+    die "port ${PORT} is already served by a process outside container ${NAME}; stop it or set PORT"
+fi
+
+if (( ! reuse )); then
     log "starting gufo on ${BIND}:${PORT} (DETACH=${DETACH})"
     docker rm -f "${NAME}" >/dev/null 2>&1 || true
     if [[ "${DETACH}" == "1" ]]; then

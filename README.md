@@ -50,20 +50,21 @@ gufo checkpoints prompt state in RAM (up to 32 GiB); changing the question after
 
 ## Quick start
 
-Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk, `git`, `g++`, `cmake`, Python 3 (`numpy`), and [`uv`](https://docs.astral.sh/uv/). Downloads go through `uvx --from huggingface_hub hf`, so no separate `hf` install is needed.
+Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk for the default recipe (~80 GiB with `-q4`), `git`, `g++`, `cmake`, Python 3 (`numpy`), and [`uv`](https://docs.astral.sh/uv/). Downloads go through `uvx --from huggingface_hub hf`, so no separate `hf` install is needed.
 
 ```bash
-./start.sh
+./start.sh        # default: Q8_0 -> I4R128
+./start.sh -q4    # UD-Q4_K_XL -> I4R128 (smaller download and output)
 ```
 
-`start.sh` is the idempotent one-command setup and launcher. It uses the no-double-quant `Q8_0` -> `I4R128` recipe and puts every model artifact under `./models` (gitignored). On a cold machine it runs the whole pipeline below; on later runs it skips finished work.
+`start.sh` is the idempotent one-command setup and launcher. By default it uses the no-double-quant `Q8_0` -> `I4R128` recipe; `-q4` selects the Unsloth `UD-Q4_K_XL` source instead and converts it to `I4R128`. Either way every model artifact stays under `./models` (gitignored). On a cold machine it runs the whole pipeline below; on later runs it skips finished work.
 
 ### What it does
 
 1. **Build** — runs `./build.sh` unless `gufo/build/strix-halo/gufo` already exists. The first build pulls ~4.5 GB of Nix/ROCm toolchain and takes ~5 minutes.
-2. **Download** — fetches Unsloth's `Q8_0` GGUF shards (~60 GB) from the pinned revision.
-3. **Convert** — compiles `tools/gguf_to_i4r128` and rewrites the 120 routed-expert tensors as `I4R128` (~1 minute, ~42.5 GB output). Non-expert weights stay at `Q8_0`.
-4. **Drafter** — downloads RadixArk's DFlash2 checkpoint and runs `tools/make_drafter.sh` to make the `Q4_K_M` drafter (~240 MB), using the first Q8_0 shard as its tokenizer source.
+2. **Download** — fetches Unsloth's `Q8_0` GGUF shards (~60 GB) from the pinned revision (`UD-Q4_K_XL`, ~36 GB, with `-q4`).
+3. **Convert** — compiles `tools/gguf_to_i4r128` and rewrites the 120 routed-expert tensors as `I4R128` (~1 minute, ~42.5 GB output; ~31.5 GB with `-q4`). Non-expert weights stay at the source quantization.
+4. **Drafter** — downloads RadixArk's DFlash2 checkpoint and runs `tools/make_drafter.sh` to make the `Q4_K_M` drafter (~240 MB), using the first selected source shard as its tokenizer source.
 5. **Vision** — downloads `mmproj-BF16.gguf` (~903 MB) into `./models` so vision is enabled.
 6. **Serve** — calls `./run.sh` with `MODEL`, `DRAFT`, and `MMPROJ`, waits for `GET /ready`, then sends the haiku smoke test through `/v1/chat/completions`.
 
@@ -71,11 +72,15 @@ Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk, `git`, 
 
 | Path | Size | Role |
 |---|---:|---|
-| `models/Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | ~60 GB | downloaded source |
-| `models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` | ~42.5 GB | converted target model |
+| `models/Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | ~60 GB | downloaded source (default) |
+| `models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` | ~42.5 GB | converted target model (default) |
+| `models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | ~36 GB | downloaded source (`-q4`) |
+| `models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` | ~31.5 GB | converted target model (`-q4`) |
 | `models/Qwen4-35B-A3B-Dflash2/` | ~750 MB | RadixArk drafter checkpoint |
 | `models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | ~240 MB | converted DFlash2 drafter |
 | `models/mmproj-BF16.gguf` | ~903 MB | vision projector |
+
+The default and `-q4` caches can coexist; `start.sh` downloads and converts only what the selected mode needs.
 
 ### Re-running and overrides
 
@@ -85,15 +90,16 @@ Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk, `git`, 
 - `hf download` resumes incomplete files and skips complete ones.
 - The I4R128 converter writes `*.partial` and renames the output only on success.
 - The drafter is built in a staging directory and moved into place.
-- A running container or an already-healthy `/ready` endpoint is reused.
+- A running container serving the selected model, or an already-healthy matching `/ready` endpoint, is reused; a container left over from the other recipe is recreated.
 - On a completed setup, it starts or reuses the server and only repeats the smoke test (`NO_TEST=1` skips it).
 
 ```bash
-./start.sh                       # foreground; Ctrl-C stops the server
-./start.sh --think off           # extra args are forwarded to `gufo serve llm`
-DETACH=1 ./start.sh              # start detached and return after the test
+./start.sh                       # foreground Q8_0 recipe; Ctrl-C stops the server
+./start.sh -q4                   # foreground UD-Q4_K_XL recipe
+./start.sh -q4 --think off       # -q4 is consumed by start.sh; extra args go to gufo
+DETACH=1 ./start.sh -q4          # start the Q4 recipe detached and return after the test
 PORT=8080 BIND=127.0.0.1 ./start.sh
-MODELS=/mnt/fast/models ./start.sh
+MODELS=/mnt/fast/models ./start.sh -q4
 ```
 
 The defaults are `BIND=0.0.0.0` and `DETACH=0`. The API has no authentication, so only bind `0.0.0.0` on a trusted network.
@@ -113,17 +119,18 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 
 `start.sh` sets these defaults; the same names work with `run.sh`, whose only differences are called out below.
 
-| Variable | Default | Meaning |
+| Variable / flag | Default | Meaning |
 |---|---|---|
+| `-q4` / `--q4` | off | use the `UD-Q4_K_XL` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
 | `MODELS` | `./models` | directory for downloads and converted artifacts (`start.sh`) |
-| `MODEL` | `./models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` (`start.sh`); required for `run.sh` | model GGUF (converted I4R128 file, or first shard of an unconverted GGUF) |
+| `MODEL` | `./models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` (`./models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` with `-q4`) | model GGUF (converted I4R128 file, or first shard of an unconverted GGUF); required for `run.sh` |
 | `DRAFT` | `./models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`start.sh`); required for `run.sh` | DFlash2 drafter GGUF |
 | `MMPROJ` | `./models/mmproj-BF16.gguf` (`start.sh`); auto next to `MODEL` | vision projector |
 | `SPEC` | `dflash2` | `dflash2`, `mtp` (with `MTP` set), or `off` (`mtp`/`off` unmeasured here) |
 | `PORT` / `BIND` | `8000` / `0.0.0.0` (`start.sh`; `run.sh` uses `127.0.0.1`) | listen address (no API key; only bind `0.0.0.0` on a trusted network) |
 | `SESSIONS` | `4` | concurrent slots (extra requests queue) |
 | `LEN` | `262144` | context per session; native limit is `1048576` (e.g. `LEN=1048576 SESSIONS=1`, untested past 200k) |
-| `DF_BASE` / `DF_ROW` | `0.95` / `0.50` | DFlash2 verify width scaling (`1.0`/`1.0` for unconverted GGUF; `0.85`/`0.45` for Q4_K_M-I4R128) |
+| `DF_BASE` / `DF_ROW` | `0.95` / `0.50` | DFlash2 verify width scaling (tuned for `UD-Q4_K_XL-I4R128`; `1.0`/`1.0` for unconverted GGUF, `0.85`/`0.45` for Q4_K_M-I4R128) |
 | `GUFO_DIR` / `NAME` | `./gufo` / `qwen4-strix-halo` | gufo checkout path / Docker container name |
 | `DETACH` | `0` | `0` stays attached after the smoke test; `1` returns and runs with `--restart unless-stopped` |
 | `FORCE_BUILD` | `0` | `1` re-runs `build.sh` even when the binary exists (`start.sh`) |
@@ -131,11 +138,11 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 | `STARTUP_TIMEOUT` | `900` | seconds to wait for `/ready` (`start.sh`) |
 | `HF_REV` | pinned Unsloth revision | revision used by `start.sh` downloads |
 
-Extra args are forwarded to `gufo serve llm`.
+Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`; `-q4` is consumed by `start.sh` and is not forwarded.
 
 **Quant alternatives:**
 - **`start.sh` default (`Q8_0` -> `I4R128`, ~42.5 GB):** routed experts are quantized directly from `Q8_0`; attention/SSM/shared experts, head/embeddings, and the NVMe n-gram table stay at `Q8_0`. ~Same speed as the benchmarked recipe, +11 GB on disk.
-- **Benchmarked (`UD-Q4_K_XL` -> `I4R128`, 31.5 GB):** routed experts re-encoded to 4.125-bit `I4R128`; attention/SSM/shared experts (`Q8_0`), output head (`Q6_K`), and the 11.5 GB NVMe n-gram table (`IQ4_NL`) stay untouched. This is the configuration behind the benchmark tables above; build it with the scripts' manual steps (`./build.sh`, download `UD-Q4_K_XL/*`, run `tools/gguf_to_i4r128`), then `MODEL=... ./start.sh` or pass it to `run.sh`.
+- **`./start.sh -q4`, benchmarked (`UD-Q4_K_XL` -> `I4R128`, ~31.5 GB):** routed experts re-encoded to 4.125-bit `I4R128`; attention/SSM/shared experts (`Q8_0`), output head (`Q6_K`), and the 11.5 GB NVMe n-gram table (`IQ4_NL`) stay untouched. This is the configuration behind the benchmark tables above, and `start.sh` downloads and converts it automatically when passed `-q4`.
 - **Untouched official GGUF:** skip the conversion and pass `UD-Q4_K_XL-00001-of-00002.gguf` as `MODEL` with `DF_BASE=1.0 DF_ROW=1.0` (~15% slower single-user).
 
 **Vision:** enabled by `start.sh`, which downloads `mmproj-BF16.gguf` (903 MB) into `./models` and passes `MMPROJ`. For a manual setup, place it next to `MODEL` (gufo auto-loads it) or pass `MMPROJ=...`. Smoke-tested 3/3 via OpenAI `image_url` (OCR + shape counting at 640x480: 0.35 s TTFT; 1280x720 bar chart: 1.16 s TTFT; 114-129 tok/s decode with DFlash2).
