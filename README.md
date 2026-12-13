@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Strix Halo (gfx1151)
 
-Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and its [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) derivative on AMD Strix Halo (`UD-Q4_K_XL`/`Q8_0` -> `I4R128` + RadixArk DFlash2). `start.sh` serves Swift-Qwen4-35B-A3B by default and the original model with `--base` or `--base-q4`. At ~135 W on the original model's `--base-q4` recipe: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **329 tok/s** across 4 users, and **3,310 tok/s** prefill (`pp8192`; **2,866 tok/s** at 128k). Defaults to 262k context; native limit is 1M.
+Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and its [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) derivative on AMD Strix Halo (`UD-Q4_K_XL`/`Q8_0` -> `I4R128` + RadixArk DFlash2). `start.sh` serves Swift-Qwen4-35B-A3B by default and the original model with `--base` or `--base-q4`. At ~135 W on the original model's `--base-q4` recipe: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **329 tok/s** across 4 users, and **3,310 tok/s** prefill (`pp8192`; **2,866 tok/s** at 128k). Defaults to the model's native 1M context; `--256k` lowers it to 262144.
 
 Tested on Ryzen AI Max+ 395 / Radeon 8060S (128 GB LPDDR5X, 16 GB BIOS carve-out), Ubuntu 26.04 (kernel 7.0, `amdgpu.cwsr_enable=0 amdgpu.gttsize=131072 ttm.pages_limit=33554432`), in both `balanced` (85 W sustained) and `performance` (~135 W sustained) power modes.
 
@@ -56,6 +56,7 @@ Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk for the 
 ./start.sh              # default: Swift-Qwen4-35B-A3B, Q8_0 -> I4R128 (see "Swift-Qwen4-35B-A3B" below)
 ./start.sh --base       # the original Qwen4-35B-A3B, Q8_0 -> I4R128
 ./start.sh --base-q4    # the original Qwen4-35B-A3B, UD-Q4_K_XL -> I4R128 (smaller download and output)
+./start.sh --256k       # 262144-token context instead of the default 1048576
 ./start.sh --help       # the flags and environment variables start.sh itself reads
 ```
 
@@ -95,7 +96,7 @@ The caches of the three recipes can coexist; `start.sh` downloads and converts o
 - `hf download` resumes incomplete files and skips complete ones.
 - The I4R128 converter writes `*.partial` and renames the output only on success.
 - The drafter is built in a staging directory and moved into place.
-- A running container serving the selected model, or an already-healthy matching `/ready` endpoint, is reused; a container left over from another recipe is recreated.
+- A running container serving the selected model at the selected context, or an already-healthy matching `/ready` endpoint, is reused; a container left over from another recipe or another context is recreated.
 - On a completed setup, it starts or reuses the server and only repeats the smoke test (`NO_TEST=1` skips it).
 
 ```bash
@@ -103,6 +104,7 @@ The caches of the three recipes can coexist; `start.sh` downloads and converts o
 ./start.sh --base                # foreground recipe with the original model, Q8_0 source
 ./start.sh --base-q4             # foreground recipe with the original model, UD-Q4_K_XL source
 ./start.sh --base-q4 --think off # the recipe flag is consumed by start.sh; extra args go to gufo
+./start.sh --256k                # 262144-token context instead of the default 1048576
 DETACH=1 ./start.sh --base-q4    # start that recipe detached and return after the test
 PORT=8080 BIND=127.0.0.1 ./start.sh
 MODELS=/mnt/fast/models ./start.sh --base-q4
@@ -133,6 +135,8 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 | `--base` | off | use the original model's `Q8_0` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
 | `--base-q4` | off | use the original model's `UD-Q4_K_XL` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
 | `-h` / `--help` | | print the flags and environment variables `start.sh` itself reads, then exit (`start.sh` only) |
+| `--1M` | on (the default) | context of `1048576` tokens per session, the model's native limit; overrides `LEN` (`start.sh` only) |
+| `--256k` | off | context of `262144` tokens per session; overrides `LEN` (`start.sh` only) |
 | `MODELS` | `./models` | directory for downloads and converted artifacts (`start.sh`) |
 | `MODEL` | `./models/swift/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf` (`./models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` with `--base`, `./models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` with `--base-q4`) | model GGUF (converted I4R128 file, or first shard of an unconverted GGUF). Without a recipe flag, a `MODEL` you set is served as-is under the name stored in the file; a recipe flag overrides it. Required for `run.sh` |
 | `DRAFT` | `./models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`start.sh`); required for `run.sh` | DFlash2 drafter GGUF |
@@ -140,7 +144,7 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 | `SPEC` | `dflash2` | `dflash2`, `mtp` (with `MTP` set), or `off` (`mtp`/`off` unmeasured here) |
 | `PORT` / `BIND` | `8000` / `0.0.0.0` (`start.sh`; `run.sh` uses `127.0.0.1`) | listen address (no API key; only bind `0.0.0.0` on a trusted network) |
 | `SESSIONS` | `4` | concurrent slots (extra requests queue) |
-| `LEN` | `262144` | context per session; native limit is `1048576` (e.g. `LEN=1048576 SESSIONS=1`, untested past 200k) |
+| `LEN` | `1048576` (`start.sh`); `262144` (`run.sh` alone) | context per session; `--1M` and `--256k` override it. The native limit is `1048576`; context past 200k is untested |
 | `DF_BASE` / `DF_ROW` | `0.95` / `0.50` | DFlash2 verify width scaling (tuned for `UD-Q4_K_XL-I4R128`; `1.0`/`1.0` for unconverted GGUF, `0.85`/`0.45` for Q4_K_M-I4R128) |
 | `GUFO_DIR` / `NAME` | `./gufo` / `qwen4-strix-halo` | gufo checkout path / Docker container name |
 | `DETACH` | `0` | `0` stays attached after the smoke test; `1` returns and runs with `--restart unless-stopped` |
@@ -150,7 +154,7 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 | `HF_REV` | pinned Unsloth revision | revision used by `start.sh` downloads from Unsloth (`--base`, `--base-q4`) |
 | `SWIFT_REV` | pinned ukisai revision | revision used by `start.sh` downloads from ukisai (default, `--swift`) |
 
-Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`. `--swift`, `--base`, `--base-q4` and `-h` / `--help` are consumed by `start.sh` and not forwarded; the three recipe flags cannot be combined. `-q4` and `--q4` were replaced by `--base-q4` and now stop with that message.
+Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`. `--swift`, `--base`, `--base-q4`, `--1M`, `--256k` and `-h` / `--help` are consumed by `start.sh` and not forwarded; the three recipe flags cannot be combined, and neither can `--1M` and `--256k`. `-q4` and `--q4` were replaced by `--base-q4` and now stop with that message.
 
 **Quant alternatives:**
 - **`start.sh` default (`Q8_0` -> `I4R128`, ~42.5 GB):** routed experts are quantized directly from `Q8_0`; attention/SSM/shared experts, head/embeddings, and the NVMe n-gram table stay at `Q8_0`. The default does this on the Swift source; `./start.sh --base` does the same on the original model.

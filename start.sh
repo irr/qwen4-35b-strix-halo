@@ -18,7 +18,7 @@
 #   Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf                            converted drafter (~240 MB)
 #   mmproj-BF16.gguf                                             vision projector with --base and --base-q4 (~903 MB)
 #
-# Re-running is safe: finished artifacts and a running server are reused.
+# Re-running is safe: finished artifacts and a running server for the selected model and context are reused.
 # Downloads run through `uvx --from huggingface_hub hf`, so only `uv` is required on the host.
 set -euo pipefail
 
@@ -36,7 +36,7 @@ usage() {
 Usage: ./start.sh [--swift | --base | --base-q4] [gufo options]
 
 Sets up whatever is missing, starts gufo, waits for /ready and runs a haiku smoke test.
-Re-running is safe: finished artifacts and a running server are reused.
+Re-running is safe: finished artifacts and a running server for the selected model and context are reused.
 
 Flags (consumed by start.sh):
   --swift        ukisai's Swift-Qwen4-35B-A3B, Q8_0 -> I4R128 (~60 GB download, ~42.5 GB model), served
@@ -45,9 +45,11 @@ Flags (consumed by start.sh):
                  ~42.5 GB model), served as Qwen4-35B-A3B
   --base-q4      the original Qwen4-35B-A3B from Unsloth's UD-Q4_K_XL source, -> I4R128 (~36 GB
                  download, ~31.5 GB model), served as Qwen4-35B-A3B
+  --1M           1048576-token context per session, the model's native limit. This is the default.
+  --256k         262144-token context per session
   -h, --help     print this help and exit
-  Use at most one recipe flag. Any other option is forwarded through run.sh to `gufo serve llm`,
-  e.g. --think off.
+  Use at most one recipe flag, and at most one of --1M and --256k. Any other option is forwarded
+  through run.sh to `gufo serve llm`, e.g. --think off.
 
 Environment:
   MODELS            model directory (default ./models)
@@ -69,27 +71,41 @@ Environment:
   GUFO_DIR          gufo checkout holding the build.sh result (default ./gufo)
   LLAMA_CPP         llama.cpp checkout used to build llama-quantize for the drafter (default ./llama.cpp)
 
-  SESSIONS, LEN, SPEC and MTP are read by run.sh only and reach it unchanged; see the top of run.sh.
+  SESSIONS, LEN, SPEC and MTP are read by run.sh only; see the top of run.sh. LEN reaches it unchanged
+  unless --1M or --256k is given, and defaults to 1048576 when unset.
 EOF
     exit 0
 }
-# --swift, --base and --base-q4 select the recipe; strip them so they are not forwarded to gufo.
+# --swift, --base and --base-q4 select the recipe; strip them and the context flags so they are not
+# forwarded to gufo.
 SWIFT=0
 BASE=0
 BASE_Q4=0
 OLD_Q4=0
+ONE_M=0
+CTX_256K=0
 ARGS=()
 for arg in "$@"; do
     case "${arg}" in
         --swift) SWIFT=1 ;;
         --base) BASE=1 ;;
         --base-q4) BASE_Q4=1 ;;
+        --1M) ONE_M=1 ;;
+        --256k) CTX_256K=1 ;;
         -q4 | --q4) OLD_Q4=1 ;;
         -h | --help) usage ;;
         *) ARGS+=("${arg}") ;;
     esac
 done
 set -- ${ARGS[@]+"${ARGS[@]}"}
+
+# --1M is the default: the model's native context limit. --256k lowers the context to 262144. run.sh
+# reads it as LEN: a flag wins over a LEN of your own, which wins over the default.
+if (( CTX_256K )); then
+    export LEN=262144
+elif (( ONE_M )) || [[ -z "${LEN:-}" ]]; then
+    export LEN=1048576
+fi
 
 # SRC_* describe the downloaded source and Q8_* name its shards. The values are the default (Swift) recipe;
 # --base and --base-q4 point them at their own.
@@ -195,6 +211,10 @@ fi
 # Each recipe flag names its own model, so at most one of them can apply.
 if (( SWIFT + BASE + BASE_Q4 > 1 )); then
     die "use at most one of --swift, --base and --base-q4"
+fi
+# --1M and --256k name different contexts, so at most one of them can apply.
+if (( ONE_M && CTX_256K )); then
+    die "use at most one of --1M and --256k"
 fi
 
 need docker
@@ -329,6 +349,12 @@ container_serves_model() {
     docker inspect -f '{{join .Config.Cmd " "}}' "${NAME}" 2>/dev/null \
         | grep -Fq -- "--model /models/model/$(basename "${MODEL}") "
 }
+container_serves_context() {
+    # run.sh passes `--sessions N --context LEN`; --context is the last argument when no gufo option
+    # follows, so the number must end at a space or the end of the line.
+    docker inspect -f '{{join .Config.Cmd " "}}' "${NAME}" 2>/dev/null \
+        | grep -Eq -- "--sessions [0-9]+ --context ${LEN}( |\$)"
+}
 dump_logs() {
     if [[ -n "$(container_state)" ]]; then
         docker logs --tail 50 "${NAME}" 2>&1 || true
@@ -355,10 +381,11 @@ on_signal() { stop_server; exit 130; }
 trap on_signal INT TERM
 trap stop_server EXIT
 
-# A container left over from the other recipe must not be mistaken for this one.
+# A container left over from another recipe, or started with another context, must not be mistaken
+# for this one.
 reuse=0
-if container_running && ! container_serves_model; then
-    log "container ${NAME} is serving a different model; recreating it for $(basename "${MODEL}")"
+if container_running && { ! container_serves_model || ! container_serves_context; }; then
+    log "container ${NAME} is serving a different model or context; recreating it for $(basename "${MODEL}") at ${LEN} tokens"
     docker rm -f "${NAME}" >/dev/null 2>&1 || true
 fi
 
