@@ -1,36 +1,22 @@
 #!/usr/bin/env bash
 # One-command, idempotent setup + launch of Qwen4-35B-A3B on Strix Halo.
-# Serves the no-double-quant Q8_0 -> I4R128 recipe by default, or Unsloth UD-Q4_K_XL -> I4R128 with -q4.
+# Serves ukisai's Swift-Qwen4-35B-A3B derivative (Q8_0 -> I4R128) by default, the original model from
+# Unsloth's Q8_0 source with --base, or from Unsloth's UD-Q4_K_XL source with --base-q4.
 #
-#   ./start.sh                 # set up anything missing, start attached, wait for /ready, smoke-test
-#   ./start.sh -q4             # same, using the UD-Q4_K_XL source/model instead of Q8_0
-#   ./start.sh --think off     # extra args are forwarded through run.sh to `gufo serve llm`
-#   DETACH=1 ./start.sh        # start detached and return after the smoke test
-#   FORCE_BUILD=1 ./start.sh   # re-run ./build.sh even when the gufo binary already exists
-#   NO_TEST=1 ./start.sh       # start/wait but skip the haiku smoke test
+#   ./start.sh [--swift | --base | --base-q4] [gufo options]   # other options go through run.sh to `gufo serve llm`
+#   ./start.sh --help                                          # flags and environment variables (usage below)
 #
-# Binding 0.0.0.0 exposes an unauthenticated API; use only on a trusted network.
-#
-# All model artifacts live under ./models (Q8_0 and -q4 caches can coexist):
-#   Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf   downloaded source (~60 GB)
-#   Qwen4-35B-A3B-Q8_0-I4R128.gguf                     converted model (~42.5 GB)
-#   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf  downloaded source with -q4 (~36 GB)
-#   Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf               converted model with -q4 (~31.5 GB)
-#   Qwen4-35B-A3B-Dflash2/                             RadixArk drafter checkpoint
-#   Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf                  converted drafter (~240 MB)
-#   mmproj-BF16.gguf                                   vision projector (~903 MB)
-#
-# Environment:
-#   MODELS           model directory (default ./models)
-#   MODEL / DRAFT / MMPROJ  override individual artifact paths (-q4 overrides MODEL)
-#   FORCE_BUILD      1 reruns build.sh (default 0)
-#   PORT / BIND      listen address (default 8000 / 0.0.0.0)
-#   NAME             container name (default qwen4-strix-halo)
-#   DETACH           0 stays attached after the smoke test; 1 returns immediately (default 0)
-#   STARTUP_TIMEOUT  seconds to wait for /ready (default 900)
-#   NO_TEST          1 skips the smoke test (default 0)
-#   DF_BASE / DF_ROW DFlash2 verify width (default 0.95 / 0.50)
-#   HF_REV           pinned Unsloth revision
+# All model artifacts live under ./models (the three recipe caches can coexist):
+#   swift/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf  downloaded source (~60 GB)
+#   swift/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf                   converted model (~42.5 GB)
+#   swift/mmproj-BF16.gguf                                       vision projector (~903 MB)
+#   Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf              downloaded source with --base (~60 GB)
+#   Qwen4-35B-A3B-Q8_0-I4R128.gguf                               converted model with --base (~42.5 GB)
+#   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf  downloaded source with --base-q4 (~36 GB)
+#   Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf                         converted model with --base-q4 (~31.5 GB)
+#   Qwen4-35B-A3B-Dflash2/                                       RadixArk drafter checkpoint
+#   Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf                            converted drafter (~240 MB)
+#   mmproj-BF16.gguf                                             vision projector with --base and --base-q4 (~903 MB)
 #
 # Re-running is safe: finished artifacts and a running server are reused.
 # Downloads run through `uvx --from huggingface_hub hf`, so only `uv` is required on the host.
@@ -41,48 +27,133 @@ cd "${HERE}"
 
 MODELS="${MODELS:-${HERE}/models}"
 HF_REV="${HF_REV:-85a51187d937d87d799be9a10fa30732ee31432c}"
+SWIFT_REV="${SWIFT_REV:-660ec6cb76afef682697c24d03c331ee2d9c0d05}"
 
-# -q4 selects the UD-Q4_K_XL source; strip it so it is not forwarded to gufo.
-Q4=0
+# ./start.sh --help: the flags and environment variables this script reads. gufo's own options are not
+# listed here; anything this script does not consume is forwarded to `gufo serve llm`.
+usage() {
+    cat <<'EOF'
+Usage: ./start.sh [--swift | --base | --base-q4] [gufo options]
+
+Sets up whatever is missing, starts gufo, waits for /ready and runs a haiku smoke test.
+Re-running is safe: finished artifacts and a running server are reused.
+
+Flags (consumed by start.sh):
+  --swift        ukisai's Swift-Qwen4-35B-A3B, Q8_0 -> I4R128 (~60 GB download, ~42.5 GB model), served
+                 as Swift-Qwen4-35B-A3B. This is the default.
+  --base         the original Qwen4-35B-A3B from Unsloth's Q8_0 source, -> I4R128 (~60 GB download,
+                 ~42.5 GB model), served as Qwen4-35B-A3B
+  --base-q4      the original Qwen4-35B-A3B from Unsloth's UD-Q4_K_XL source, -> I4R128 (~36 GB
+                 download, ~31.5 GB model), served as Qwen4-35B-A3B
+  -h, --help     print this help and exit
+  Use at most one recipe flag. Any other option is forwarded through run.sh to `gufo serve llm`,
+  e.g. --think off.
+
+Environment:
+  MODELS            model directory (default ./models)
+  MODEL             a model GGUF of your own. Without a recipe flag it is served as-is, named as the file names
+                    itself; with a recipe flag the flag's model is used instead
+  DRAFT             the DFlash2 drafter GGUF (default models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf)
+  MMPROJ            the vision projector GGUF (default mmproj-BF16.gguf of the selected recipe)
+  FORCE_BUILD       1 re-runs build.sh even when the gufo binary exists (default 0)
+  PORT              listen port (default 8000)
+  BIND              listen address (default 0.0.0.0; the API has no authentication, so only bind 0.0.0.0
+                    on a trusted network)
+  NAME              container name (default qwen4-strix-halo)
+  DETACH            1 starts detached and returns after the smoke test; 0 stays attached (default 0)
+  STARTUP_TIMEOUT   seconds to wait for /ready (default 900)
+  NO_TEST           1 skips the smoke test (default 0)
+  DF_BASE / DF_ROW  DFlash2 verify width (default 0.95 / 0.50)
+  HF_REV            pinned Unsloth revision (--base and --base-q4)
+  SWIFT_REV         pinned ukisai Swift-Qwen4-35B-A3B-GGUF revision (default and --swift)
+  GUFO_DIR          gufo checkout holding the build.sh result (default ./gufo)
+  LLAMA_CPP         llama.cpp checkout used to build llama-quantize for the drafter (default ./llama.cpp)
+
+  SESSIONS, LEN, SPEC and MTP are read by run.sh only and reach it unchanged; see the top of run.sh.
+EOF
+    exit 0
+}
+# --swift, --base and --base-q4 select the recipe; strip them so they are not forwarded to gufo.
+SWIFT=0
+BASE=0
+BASE_Q4=0
+OLD_Q4=0
 ARGS=()
 for arg in "$@"; do
     case "${arg}" in
-        -q4 | --q4) Q4=1 ;;
+        --swift) SWIFT=1 ;;
+        --base) BASE=1 ;;
+        --base-q4) BASE_Q4=1 ;;
+        -q4 | --q4) OLD_Q4=1 ;;
+        -h | --help) usage ;;
         *) ARGS+=("${arg}") ;;
     esac
 done
 set -- ${ARGS[@]+"${ARGS[@]}"}
 
-# Q8_* name the selected source shards (Q4 mode points them at UD-Q4_K_XL).
-Q8_DIR="${MODELS}/Q8_0"
-Q8_FIRST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
-Q8_LAST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
-SRC_INCLUDE='Q8_0/*'
-SRC_LABEL='Q8_0'
+# SRC_* describe the downloaded source and Q8_* name its shards. The values are the default (Swift) recipe;
+# --base and --base-q4 point them at their own.
+SRC_REPO='ukisai/Swift-Qwen4-35B-A3B-GGUF'
+SRC_REV="${SWIFT_REV}"
+DL_DIR="${MODELS}/swift"   # hf download --local-dir for this recipe
+Q8_DIR="${DL_DIR}/Q8_0"
+Q8_FIRST="${Q8_DIR}/Swift-Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+Q8_LAST="${Q8_DIR}/Swift-Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+SRC_DIR='Q8_0'       # directory of the source inside SRC_REPO
+SRC_INCLUDE="${SRC_DIR}/*"
+SRC_LABEL='Swift Q8_0'
 SRC_SIZE_GB=60
 OUT_SIZE_GB=42.5
 FREE_WARN_GB=120
 FREE_NEED_GB=105
+# The model ID gufo exposes; without --served-model-name it names the model after the GGUF's general.name.
+SERVED_NAME='Swift-Qwen4-35B-A3B'
+# 1 when the selected recipe names the model and therefore the model ID; 0 when MODEL names a file of the
+# caller's own, which keeps the name stored in the file.
+RECIPE_MODEL=1
+SWIFT_MODEL="${DL_DIR}/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf"
 
-if (( Q4 )); then
-    Q8_DIR="${MODELS}/UD-Q4_K_XL"
+if (( BASE )); then
+    SRC_REPO='unsloth/Qwen4-35B-A3B-GGUF'
+    SRC_REV="${HF_REV}"
+    DL_DIR="${MODELS}"
+    Q8_DIR="${DL_DIR}/Q8_0"
+    Q8_FIRST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    Q8_LAST="${Q8_DIR}/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+    SRC_LABEL='Q8_0'
+    MODEL="${DL_DIR}/Qwen4-35B-A3B-Q8_0-I4R128.gguf"
+    SERVED_NAME='Qwen4-35B-A3B'
+elif (( BASE_Q4 )); then
+    SRC_REPO='unsloth/Qwen4-35B-A3B-GGUF'
+    SRC_REV="${HF_REV}"
+    DL_DIR="${MODELS}"
+    Q8_DIR="${DL_DIR}/UD-Q4_K_XL"
     Q8_FIRST="${Q8_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     Q8_LAST="${Q8_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
-    MODEL="${MODELS}/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf"
+    SRC_DIR='UD-Q4_K_XL'
     SRC_INCLUDE='UD-Q4_K_XL/*'
     SRC_LABEL='UD-Q4_K_XL'
     SRC_SIZE_GB=36
     OUT_SIZE_GB=31.5
     FREE_WARN_GB=80
     FREE_NEED_GB=70
+    MODEL="${DL_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf"
+    SERVED_NAME='Qwen4-35B-A3B'
+elif (( SWIFT )); then
+    MODEL="${SWIFT_MODEL}"
 else
-    MODEL="${MODEL:-${MODELS}/Qwen4-35B-A3B-Q8_0-I4R128.gguf}"
+    # No recipe flag: a MODEL from the environment is served as it is; otherwise the default recipe's model.
+    if [[ -n "${MODEL:-}" && "${MODEL}" != "${SWIFT_MODEL}" ]]; then
+        RECIPE_MODEL=0
+    else
+        MODEL="${SWIFT_MODEL}"
+    fi
 fi
 
 DRAFTER_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 DRAFTER_SRC="${MODELS}/Qwen4-35B-A3B-Dflash2"
 DRAFT="${DRAFT:-${MODELS}/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf}"
-MMPROJ="${MMPROJ:-${MODELS}/mmproj-BF16.gguf}"
+MMPROJ="${MMPROJ:-${DL_DIR}/mmproj-BF16.gguf}"
 
 GUFO_DIR="${GUFO_DIR:-${HERE}/gufo}"
 GUFO_BIN="${GUFO_DIR}/build/strix-halo/gufo"
@@ -116,6 +187,15 @@ hf_download() {
 }
 
 # ---------------------------------------------------------------- preflight
+
+# -q4 was renamed.
+if (( OLD_Q4 )); then
+    die "-q4 is now --base-q4, the original model from Unsloth's UD-Q4_K_XL source"
+fi
+# Each recipe flag names its own model, so at most one of them can apply.
+if (( SWIFT + BASE + BASE_Q4 > 1 )); then
+    die "use at most one of --swift, --base and --base-q4"
+fi
 
 need docker
 need curl
@@ -167,9 +247,9 @@ fi
 
 if [[ ! -s "${MODEL}" ]]; then
     if [[ ! -s "${Q8_FIRST}" || ! -s "${Q8_LAST}" ]]; then
-        log "downloading Unsloth ${SRC_LABEL} GGUF (~${SRC_SIZE_GB} GB) into $(rel "${Q8_DIR}")"
-        hf_download unsloth/Qwen4-35B-A3B-GGUF --revision "${HF_REV}" \
-            --include "${SRC_INCLUDE}" --local-dir "${MODELS}"
+        log "downloading ${SRC_LABEL} GGUF (~${SRC_SIZE_GB} GB) from ${SRC_REPO} into $(rel "${Q8_DIR}")"
+        hf_download "${SRC_REPO}" --revision "${SRC_REV}" \
+            --include "${SRC_INCLUDE}" --local-dir "${DL_DIR}"
     else
         log "${SRC_LABEL} shards present"
     fi
@@ -180,8 +260,8 @@ else
     # make_drafter.sh copies the tokenizer from the first source shard.
     if [[ ! -s "${DRAFT}" && ! -s "${Q8_FIRST}" ]]; then
         log "downloading the first ${SRC_LABEL} shard (tokenizer source for the drafter)"
-        hf_download unsloth/Qwen4-35B-A3B-GGUF --revision "${HF_REV}" \
-            --include "${SRC_LABEL}/$(basename "${Q8_FIRST}")" --local-dir "${MODELS}"
+        hf_download "${SRC_REPO}" --revision "${SRC_REV}" \
+            --include "${SRC_DIR}/$(basename "${Q8_FIRST}")" --local-dir "${DL_DIR}"
     fi
 fi
 
@@ -225,9 +305,9 @@ fi
 # ---------------------------------------------------------------- 5. vision
 
 if [[ ! -s "${MMPROJ}" ]]; then
-    log "downloading vision projector mmproj-BF16.gguf (~903 MB)"
-    hf_download unsloth/Qwen4-35B-A3B-GGUF --revision "${HF_REV}" \
-        --include 'mmproj-BF16.gguf' --local-dir "${MODELS}"
+    log "downloading vision projector mmproj-BF16.gguf (~903 MB) from ${SRC_REPO} into $(rel "${DL_DIR}")"
+    hf_download "${SRC_REPO}" --revision "${SRC_REV}" \
+        --include 'mmproj-BF16.gguf' --local-dir "${DL_DIR}"
 fi
 [[ -s "${MMPROJ}" ]] || die "vision projector download failed: ${MMPROJ}"
 log "vision projector present: $(rel "${MMPROJ}")"
@@ -244,8 +324,10 @@ is_ready() { curl -sf --max-time 2 "${READY_URL}" >/dev/null 2>&1; }
 container_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "${NAME}"; }
 container_state() { docker inspect -f '{{.State.Running}}' "${NAME}" 2>/dev/null || true; }
 container_serves_model() {
+    # run.sh passes `--model /models/model/<file>`; match that whole argument, since a bare file name would
+    # also match inside Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf when Qwen4-35B-A3B-Q8_0-I4R128.gguf is selected.
     docker inspect -f '{{join .Config.Cmd " "}}' "${NAME}" 2>/dev/null \
-        | grep -Fq -- "$(basename "${MODEL}")"
+        | grep -Fq -- "--model /models/model/$(basename "${MODEL}") "
 }
 dump_logs() {
     if [[ -n "$(container_state)" ]]; then
@@ -293,10 +375,19 @@ fi
 if (( ! reuse )); then
     log "starting gufo on ${BIND}:${PORT} (DETACH=${DETACH})"
     docker rm -f "${NAME}" >/dev/null 2>&1 || true
+    # run.sh appends "$@" to `gufo serve llm`. A recipe names its model, because the Swift files are stored
+    # under the generic name "Src". The name goes last, so that a name given on the command line stays the
+    # primary one. A MODEL of the caller's own keeps the name stored in its file.
+    served_args=()
+    if (( RECIPE_MODEL )); then
+        served_args=(--served-model-name "${SERVED_NAME}")
+    fi
     if [[ "${DETACH}" == "1" ]]; then
-        MODEL="${MODEL}" DRAFT="${DRAFT}" MMPROJ="${MMPROJ}" "${HERE}/run.sh" "$@"
+        MODEL="${MODEL}" DRAFT="${DRAFT}" MMPROJ="${MMPROJ}" "${HERE}/run.sh" "$@" \
+            ${served_args[@]+"${served_args[@]}"}
     else
-        MODEL="${MODEL}" DRAFT="${DRAFT}" MMPROJ="${MMPROJ}" "${HERE}/run.sh" "$@" &
+        MODEL="${MODEL}" DRAFT="${DRAFT}" MMPROJ="${MMPROJ}" "${HERE}/run.sh" "$@" \
+            ${served_args[@]+"${served_args[@]}"} &
         server_pid=$!
     fi
     started=1
@@ -337,7 +428,17 @@ if [[ "${NO_TEST}" == "1" ]]; then
 else
     log "running smoke test"
     test_url="http://${PROBE_HOST}:${PORT}/v1/chat/completions"
-    payload='{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Write a haiku about GPUs."}],"chat_template_kwargs":{"enable_thinking":false}}'
+    # A recipe's model is asked for by its name, which also checks the name gufo was given. The server is
+    # asked for the ID of a MODEL of the caller's own, since that name comes from the file.
+    test_model="${SERVED_NAME}"
+    if (( ! RECIPE_MODEL )); then
+        listed="$(curl -sf --max-time 10 "http://${PROBE_HOST}:${PORT}/v1/models" 2>/dev/null \
+            | grep -o '"id": *"[^"]*"' | head -n 1 | sed 's/^"id": *"\(.*\)"$/\1/' || true)"
+        if [[ -n "${listed}" ]]; then
+            test_model="${listed}"
+        fi
+    fi
+    payload='{"model":"'"${test_model}"'","messages":[{"role":"user","content":"Write a haiku about GPUs."}],"chat_template_kwargs":{"enable_thinking":false}}'
     if ! response="$(curl -sS --fail-with-body --max-time 300 "${test_url}" \
         -H 'Content-Type: application/json' -d "${payload}")"; then
         printf '%s\n' "${response:-}" >&2

@@ -1,12 +1,12 @@
 # Qwen4-35B-A3B on Strix Halo (gfx1151)
 
-Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on AMD Strix Halo (`UD-Q4_K_XL`/`Q8_0` -> `I4R128` + RadixArk DFlash2). At ~135 W: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **329 tok/s** across 4 users, and **3,310 tok/s** prefill (`pp8192`; **2,866 tok/s** at 128k). Defaults to 262k context; native limit is 1M.
+Patched [gufo](https://github.com/gufo-org/gufo) build and scripts for [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and its [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) derivative on AMD Strix Halo (`UD-Q4_K_XL`/`Q8_0` -> `I4R128` + RadixArk DFlash2). `start.sh` serves Swift-Qwen4-35B-A3B by default and the original model with `--base` or `--base-q4`. At ~135 W on the original model's `--base-q4` recipe: **213 tok/s** lists, **140** code, **84** prose (1 user; stock gufo 0.40.0 is ~54), **329 tok/s** across 4 users, and **3,310 tok/s** prefill (`pp8192`; **2,866 tok/s** at 128k). Defaults to 262k context; native limit is 1M.
 
 Tested on Ryzen AI Max+ 395 / Radeon 8060S (128 GB LPDDR5X, 16 GB BIOS carve-out), Ubuntu 26.04 (kernel 7.0, `amdgpu.cwsr_enable=0 amdgpu.gttsize=131072 ttm.pages_limit=33554432`), in both `balanced` (85 W sustained) and `performance` (~135 W sustained) power modes.
 
 ## Benchmarks
 
-5 Dec 2026, thinking off, temp 0 (`gufo eval` runs with thinking on). Raw JSON in `results/` (`tools/bench_conc.py`, `tools/bench_ctx.py`, `tools/eval_quality.py`).
+5 Dec 2026, thinking off, temp 0 (`gufo eval` runs with thinking on). Raw JSON in `results/` (`tools/bench_conc.py`, `tools/bench_ctx.py`, `tools/eval_quality.py`). All numbers in this section are for the original model on the `--base-q4` recipe (`UD-Q4_K_XL` -> `I4R128`); the default Swift recipe is not benchmarked.
 
 **Summary (85 W vs ~135 W vs stock gufo 0.40.0)**
 
@@ -50,37 +50,42 @@ gufo checkpoints prompt state in RAM (up to 32 GiB); changing the question after
 
 ## Quick start
 
-Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk for the default recipe (~80 GiB with `-q4`), `git`, `g++`, `cmake`, Python 3 (`numpy`), and [`uv`](https://docs.astral.sh/uv/). Downloads go through `uvx --from huggingface_hub hf`, so no separate `hf` install is needed.
+Requires a 128 GB Strix Halo machine, Docker, roughly 120 GiB free disk for the default recipe and for `--base` (~80 GiB with `--base-q4`), `git`, `g++`, `cmake`, Python 3 (`numpy`), and [`uv`](https://docs.astral.sh/uv/). Downloads go through `uvx --from huggingface_hub hf`, so no separate `hf` install is needed.
 
 ```bash
-./start.sh        # default: Q8_0 -> I4R128
-./start.sh -q4    # UD-Q4_K_XL -> I4R128 (smaller download and output)
+./start.sh              # default: Swift-Qwen4-35B-A3B, Q8_0 -> I4R128 (see "Swift-Qwen4-35B-A3B" below)
+./start.sh --base       # the original Qwen4-35B-A3B, Q8_0 -> I4R128
+./start.sh --base-q4    # the original Qwen4-35B-A3B, UD-Q4_K_XL -> I4R128 (smaller download and output)
+./start.sh --help       # the flags and environment variables start.sh itself reads
 ```
 
-`start.sh` is the idempotent one-command setup and launcher. By default it uses the no-double-quant `Q8_0` -> `I4R128` recipe; `-q4` selects the Unsloth `UD-Q4_K_XL` source instead and converts it to `I4R128`. Either way every model artifact stays under `./models` (gitignored). On a cold machine it runs the whole pipeline below; on later runs it skips finished work.
+`start.sh` is the idempotent one-command setup and launcher. By default it applies the no-double-quant `Q8_0` -> `I4R128` recipe to ukisai's `Swift-Qwen4-35B-A3B` derivative and serves it as `Swift-Qwen4-35B-A3B`. `--base` applies the same recipe to the original model from Unsloth's `Q8_0` source instead, and `--base-q4` to the original model from Unsloth's `UD-Q4_K_XL` source; both are served as `Qwen4-35B-A3B`. The recipe flags cannot be combined. Either way every model artifact stays under `./models` (gitignored). On a cold machine it runs the whole pipeline below; on later runs it skips finished work.
 
 ### What it does
 
 1. **Build** — runs `./build.sh` unless `gufo/build/strix-halo/gufo` already exists. The first build pulls ~4.5 GB of Nix/ROCm toolchain and takes ~5 minutes.
-2. **Download** — fetches Unsloth's `Q8_0` GGUF shards (~60 GB) from the pinned revision (`UD-Q4_K_XL`, ~36 GB, with `-q4`).
-3. **Convert** — compiles `tools/gguf_to_i4r128` and rewrites the 120 routed-expert tensors as `I4R128` (~1 minute, ~42.5 GB output; ~31.5 GB with `-q4`). Non-expert weights stay at the source quantization.
+2. **Download** — fetches ukisai's Swift `Q8_0` GGUF shards (~60 GB) from the pinned revision (Unsloth's `Q8_0` shards, ~60 GB, with `--base`; Unsloth's `UD-Q4_K_XL` shards, ~36 GB, with `--base-q4`).
+3. **Convert** — compiles `tools/gguf_to_i4r128` and rewrites the 120 routed-expert tensors as `I4R128` (~1 minute, ~42.5 GB output; ~31.5 GB with `--base-q4`). Non-expert weights stay at the source quantization.
 4. **Drafter** — downloads RadixArk's DFlash2 checkpoint and runs `tools/make_drafter.sh` to make the `Q4_K_M` drafter (~240 MB), using the first selected source shard as its tokenizer source.
-5. **Vision** — downloads `mmproj-BF16.gguf` (~903 MB) into `./models` so vision is enabled.
-6. **Serve** — calls `./run.sh` with `MODEL`, `DRAFT`, and `MMPROJ`, waits for `GET /ready`, then sends the haiku smoke test through `/v1/chat/completions`.
+5. **Vision** — downloads `mmproj-BF16.gguf` (~903 MB) into `./models/swift` for the default recipe or `./models` for `--base` and `--base-q4`, so vision is enabled.
+6. **Serve** — calls `./run.sh` with `MODEL`, `DRAFT`, and `MMPROJ`, names the server with `--served-model-name` (`Swift-Qwen4-35B-A3B` for the default recipe, `Qwen4-35B-A3B` for `--base` and `--base-q4`), waits for `GET /ready`, then sends the haiku smoke test through `/v1/chat/completions`.
 
 ### Model files
 
 | Path | Size | Role |
 |---|---:|---|
-| `models/Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | ~60 GB | downloaded source (default) |
-| `models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` | ~42.5 GB | converted target model (default) |
-| `models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | ~36 GB | downloaded source (`-q4`) |
-| `models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` | ~31.5 GB | converted target model (`-q4`) |
+| `models/Q8_0/Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | ~60 GB | downloaded source (`--base`) |
+| `models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` | ~42.5 GB | converted target model (`--base`) |
+| `models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` | ~36 GB | downloaded source (`--base-q4`) |
+| `models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` | ~31.5 GB | converted target model (`--base-q4`) |
+| `models/swift/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf` | ~60 GB | downloaded source (default) |
+| `models/swift/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf` | ~42.5 GB | converted target model (default) |
+| `models/swift/mmproj-BF16.gguf` | ~903 MB | vision projector (default) |
 | `models/Qwen4-35B-A3B-Dflash2/` | ~750 MB | RadixArk drafter checkpoint |
 | `models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | ~240 MB | converted DFlash2 drafter |
-| `models/mmproj-BF16.gguf` | ~903 MB | vision projector |
+| `models/mmproj-BF16.gguf` | ~903 MB | vision projector (`--base`, `--base-q4`) |
 
-The default and `-q4` caches can coexist; `start.sh` downloads and converts only what the selected mode needs.
+The caches of the three recipes can coexist; `start.sh` downloads and converts only what the selected recipe needs.
 
 ### Re-running and overrides
 
@@ -90,16 +95,17 @@ The default and `-q4` caches can coexist; `start.sh` downloads and converts only
 - `hf download` resumes incomplete files and skips complete ones.
 - The I4R128 converter writes `*.partial` and renames the output only on success.
 - The drafter is built in a staging directory and moved into place.
-- A running container serving the selected model, or an already-healthy matching `/ready` endpoint, is reused; a container left over from the other recipe is recreated.
+- A running container serving the selected model, or an already-healthy matching `/ready` endpoint, is reused; a container left over from another recipe is recreated.
 - On a completed setup, it starts or reuses the server and only repeats the smoke test (`NO_TEST=1` skips it).
 
 ```bash
-./start.sh                       # foreground Q8_0 recipe; Ctrl-C stops the server
-./start.sh -q4                   # foreground UD-Q4_K_XL recipe
-./start.sh -q4 --think off       # -q4 is consumed by start.sh; extra args go to gufo
-DETACH=1 ./start.sh -q4          # start the Q4 recipe detached and return after the test
+./start.sh                       # foreground default recipe (Swift-Qwen4-35B-A3B); Ctrl-C stops the server
+./start.sh --base                # foreground recipe with the original model, Q8_0 source
+./start.sh --base-q4             # foreground recipe with the original model, UD-Q4_K_XL source
+./start.sh --base-q4 --think off # the recipe flag is consumed by start.sh; extra args go to gufo
+DETACH=1 ./start.sh --base-q4    # start that recipe detached and return after the test
 PORT=8080 BIND=127.0.0.1 ./start.sh
-MODELS=/mnt/fast/models ./start.sh -q4
+MODELS=/mnt/fast/models ./start.sh --base-q4
 ```
 
 The defaults are `BIND=0.0.0.0` and `DETACH=0`. The API has no authentication, so only bind `0.0.0.0` on a trusted network.
@@ -113,19 +119,24 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "chat_template_kwargs": {"enable_thinking": false}}'
 ```
 
+`Qwen4-35B-A3B` is the model ID of the `--base` and `--base-q4` recipes. The default (`--swift`) server uses `Swift-Qwen4-35B-A3B` instead and answers 404 `model_not_found` to `Qwen4-35B-A3B`.
+
 Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh --think off`).
 
 ## Options
 
-`start.sh` sets these defaults; the same names work with `run.sh`, whose only differences are called out below.
+`start.sh` sets these defaults; the same names work with `run.sh`, whose only differences are called out below. `./start.sh --help` prints the flags and variables that `start.sh` itself reads.
 
 | Variable / flag | Default | Meaning |
 |---|---|---|
-| `-q4` / `--q4` | off | use the `UD-Q4_K_XL` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
+| `--swift` | on (the default) | use the `Swift-Qwen4-35B-A3B` `Q8_0` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
+| `--base` | off | use the original model's `Q8_0` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
+| `--base-q4` | off | use the original model's `UD-Q4_K_XL` -> `I4R128` recipe; overrides `MODEL` (`start.sh` only) |
+| `-h` / `--help` | | print the flags and environment variables `start.sh` itself reads, then exit (`start.sh` only) |
 | `MODELS` | `./models` | directory for downloads and converted artifacts (`start.sh`) |
-| `MODEL` | `./models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` (`./models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` with `-q4`) | model GGUF (converted I4R128 file, or first shard of an unconverted GGUF); required for `run.sh` |
+| `MODEL` | `./models/swift/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf` (`./models/Qwen4-35B-A3B-Q8_0-I4R128.gguf` with `--base`, `./models/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf` with `--base-q4`) | model GGUF (converted I4R128 file, or first shard of an unconverted GGUF). Without a recipe flag, a `MODEL` you set is served as-is under the name stored in the file; a recipe flag overrides it. Required for `run.sh` |
 | `DRAFT` | `./models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`start.sh`); required for `run.sh` | DFlash2 drafter GGUF |
-| `MMPROJ` | `./models/mmproj-BF16.gguf` (`start.sh`); auto next to `MODEL` | vision projector |
+| `MMPROJ` | `./models/swift/mmproj-BF16.gguf` (`./models/mmproj-BF16.gguf` with `--base` or `--base-q4`) (`start.sh`); auto next to `MODEL` | vision projector |
 | `SPEC` | `dflash2` | `dflash2`, `mtp` (with `MTP` set), or `off` (`mtp`/`off` unmeasured here) |
 | `PORT` / `BIND` | `8000` / `0.0.0.0` (`start.sh`; `run.sh` uses `127.0.0.1`) | listen address (no API key; only bind `0.0.0.0` on a trusted network) |
 | `SESSIONS` | `4` | concurrent slots (extra requests queue) |
@@ -136,16 +147,27 @@ Thinking is on by default (`"enable_thinking": false` per request, or `./run.sh 
 | `FORCE_BUILD` | `0` | `1` re-runs `build.sh` even when the binary exists (`start.sh`) |
 | `NO_TEST` | `0` | `1` skips the haiku smoke test (`start.sh`) |
 | `STARTUP_TIMEOUT` | `900` | seconds to wait for `/ready` (`start.sh`) |
-| `HF_REV` | pinned Unsloth revision | revision used by `start.sh` downloads |
+| `HF_REV` | pinned Unsloth revision | revision used by `start.sh` downloads from Unsloth (`--base`, `--base-q4`) |
+| `SWIFT_REV` | pinned ukisai revision | revision used by `start.sh` downloads from ukisai (default, `--swift`) |
 
-Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`; `-q4` is consumed by `start.sh` and is not forwarded.
+Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`. `--swift`, `--base`, `--base-q4` and `-h` / `--help` are consumed by `start.sh` and not forwarded; the three recipe flags cannot be combined. `-q4` and `--q4` were replaced by `--base-q4` and now stop with that message.
 
 **Quant alternatives:**
-- **`start.sh` default (`Q8_0` -> `I4R128`, ~42.5 GB):** routed experts are quantized directly from `Q8_0`; attention/SSM/shared experts, head/embeddings, and the NVMe n-gram table stay at `Q8_0`. ~Same speed as the benchmarked recipe, +11 GB on disk.
-- **`./start.sh -q4`, benchmarked (`UD-Q4_K_XL` -> `I4R128`, ~31.5 GB):** routed experts re-encoded to 4.125-bit `I4R128`; attention/SSM/shared experts (`Q8_0`), output head (`Q6_K`), and the 11.5 GB NVMe n-gram table (`IQ4_NL`) stay untouched. This is the configuration behind the benchmark tables above, and `start.sh` downloads and converts it automatically when passed `-q4`.
+- **`start.sh` default (`Q8_0` -> `I4R128`, ~42.5 GB):** routed experts are quantized directly from `Q8_0`; attention/SSM/shared experts, head/embeddings, and the NVMe n-gram table stay at `Q8_0`. The default does this on the Swift source; `./start.sh --base` does the same on the original model.
+- **`./start.sh --base-q4`, benchmarked (`UD-Q4_K_XL` -> `I4R128`, ~31.5 GB):** routed experts re-encoded to 4.125-bit `I4R128`; attention/SSM/shared experts (`Q8_0`), output head (`Q6_K`), and the 11.5 GB NVMe n-gram table (`IQ4_NL`) stay untouched. This is the configuration behind the benchmark tables above, and `start.sh` downloads and converts it automatically when passed `--base-q4`.
 - **Untouched official GGUF:** skip the conversion and pass `UD-Q4_K_XL-00001-of-00002.gguf` as `MODEL` with `DF_BASE=1.0 DF_ROW=1.0` (~15% slower single-user).
 
-**Vision:** enabled by `start.sh`, which downloads `mmproj-BF16.gguf` (903 MB) into `./models` and passes `MMPROJ`. For a manual setup, place it next to `MODEL` (gufo auto-loads it) or pass `MMPROJ=...`. Smoke-tested 3/3 via OpenAI `image_url` (OCR + shape counting at 640x480: 0.35 s TTFT; 1280x720 bar chart: 1.16 s TTFT; 114-129 tok/s decode with DFlash2).
+**Vision:** enabled by `start.sh`, which downloads `mmproj-BF16.gguf` (903 MB) into `./models/swift` for the default recipe or `./models` for `--base` and `--base-q4` (the two files hold the same weights) and passes `MMPROJ`. For a manual setup, place it next to `MODEL` (gufo auto-loads it) or pass `MMPROJ=...`. Smoke-tested 3/3 via OpenAI `image_url` (OCR + shape counting at 640x480: 0.35 s TTFT; 1280x720 bar chart: 1.16 s TTFT; 114-129 tok/s decode with DFlash2).
+
+### Swift-Qwen4-35B-A3B
+
+`./start.sh` serves [ukisai/Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), a reasoning-efficient derivative of Qwen4-35B-A3B, by default; `--swift` spells the same recipe out. It comes from [its GGUF repo](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF) at the pinned `SWIFT_REV`. It runs the same `Q8_0` -> `I4R128` conversion (the Swift `Q8_0` shards have the same layout as Unsloth's), downloads the Swift vision projector, and reuses the RadixArk DFlash2 drafter.
+
+- **Model ID:** the server answers to `Swift-Qwen4-35B-A3B`, not `Qwen4-35B-A3B`. The Swift GGUFs carry the generic name `Src`, so `start.sh` passes `--served-model-name Swift-Qwen4-35B-A3B` for this recipe. A `--served-model-name` of your own stays the primary name and this one becomes an alias.
+- **Reasoning effort:** upstream trained and benchmarked Swift at `xhigh`. `start.sh` leaves the default effort alone; pass `--reasoning-effort xhigh` for upstream's setting.
+- **Other recipes:** the Swift repo has no `UD-Q4_K_XL` source, so Swift has no `--base-q4` counterpart and the recipe flags cannot be combined. Use `--base` or `--base-q4` for the original model.
+- **Checked here:** `./start.sh`, `./start.sh --base` and `./start.sh --base-q4` each ran the pipeline on this machine through to a passing smoke test. Switching recipes while a server is running replaces the container for the newly selected model.
+- **Unmeasured here:** the benchmark and quality numbers above are for the original model. The drafter was trained on it too, so DFlash2 acceptance, and with it decode speed, may be lower on Swift.
 
 ## Quality
 
@@ -168,5 +190,5 @@ Extra args (`--think off`, etc.) are forwarded to `gufo serve llm`; `-q4` is con
 ## Credits & licence
 
 - [gufo](https://github.com/gufo-org/gufo) and PR authors: mminggmmingg (#1660, #1631), doctorjei (#1608, #1671), Chr1s28 (#1674).
-- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (GGUFs) and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (DFlash2 drafter; no licence listed, not bundled).
-- MIT (`LICENSE`). `patches/gufo-strix-halo.diff` modifies gufo (MIT, see `NOTICE`). Qwen4-35B-A3B weights are Apache-2.0.
+- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (GGUFs), [ukisai](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF) (Swift GGUFs) and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (DFlash2 drafter; no licence listed, not bundled).
+- MIT (`LICENSE`). `patches/gufo-strix-halo.diff` modifies gufo (MIT, see `NOTICE`). Qwen4-35B-A3B weights are Apache-2.0, and so are the Swift-Qwen4-35B-A3B weights.
