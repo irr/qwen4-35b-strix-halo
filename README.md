@@ -122,5 +122,5 @@ Extra args are forwarded to `gufo serve llm`.
 ## Credits & licence
 
 - [gufo](https://github.com/gufo-org/gufo) and PR authors: mminggmmingg (#1660, #1631), doctorjei (#1608, #1671), Chr1s28 (#1674).
-- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (GGUFs) and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (DFlash2 drafter; no licence listed, not bundled).
+- [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (GGUFs) and [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (DFlash2 drafter, Apache-2.0; not bundled).
 - MIT (`LICENSE`). `patches/gufo-strix-halo.diff` modifies gufo (MIT, see `NOTICE`). Qwen4-35B-A3B weights are Apache-2.0.
