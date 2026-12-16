@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # One-command, idempotent setup + launch of Qwen4-35B-A3B on Strix Halo.
 # Serves ukisai's Swift-Qwen4-35B-A3B derivative (Q8_0 -> I4R128) by default, the original model from
-# Unsloth's Q8_0 source with --base, or from Unsloth's UD-Q4_K_XL source with --base-q4.
+# Unsloth's Q8_0 source with --base, from Unsloth's UD-Q4_K_XL source with --base-q4, or OS-Software's
+# Swift-Qwen4-35B-A3B-Uncensored-Heretic from its UD-Q4_K_XL source with --uncensored.
 #
-#   ./start.sh [--swift | --base | --base-q4] [gufo options]   # other options go through run.sh to `gufo serve llm`
+#   ./start.sh [--swift | --base | --base-q4 | --uncensored] [gufo options]
 #   ./start.sh --help                                          # flags and environment variables (usage below)
 #
-# All model artifacts live under ./models (the three recipe caches can coexist):
+# All model artifacts live under ./models (the four recipe caches can coexist):
 #   swift/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-0000{1,2}-of-00002.gguf  downloaded source (~60 GB)
 #   swift/Swift-Qwen4-35B-A3B-Q8_0-I4R128.gguf                   converted model (~42.5 GB)
 #   swift/mmproj-BF16.gguf                                       vision projector (~903 MB)
@@ -14,6 +15,11 @@
 #   Qwen4-35B-A3B-Q8_0-I4R128.gguf                               converted model with --base (~42.5 GB)
 #   UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf  downloaded source with --base-q4 (~36 GB)
 #   Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf                         converted model with --base-q4 (~31.5 GB)
+#   swift-uncensored/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-0000{1,2}-of-00002.gguf
+#                                                                downloaded source with --uncensored (~36 GB)
+#   swift-uncensored/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-I4R128.gguf
+#                                                                converted model with --uncensored (~31.5 GB)
+#   swift-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf              vision projector with --uncensored (~903 MB)
 #   Qwen4-35B-A3B-Dflash2/                                       RadixArk drafter checkpoint
 #   Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf                            converted drafter (~240 MB)
 #   mmproj-BF16.gguf                                             vision projector with --base and --base-q4 (~903 MB)
@@ -28,12 +34,13 @@ cd "${HERE}"
 MODELS="${MODELS:-${HERE}/models}"
 HF_REV="${HF_REV:-85a51187d937d87d799be9a10fa30732ee31432c}"
 SWIFT_REV="${SWIFT_REV:-660ec6cb76afef682697c24d03c331ee2d9c0d05}"
+UNCENSORED_REV="${UNCENSORED_REV:-6e756eda6afacf513878395e435ba72364288f1d}"
 
 # ./start.sh --help: the flags and environment variables this script reads. gufo's own options are not
 # listed here; anything this script does not consume is forwarded to `gufo serve llm`.
 usage() {
     cat <<'EOF'
-Usage: ./start.sh [--swift | --base | --base-q4] [gufo options]
+Usage: ./start.sh [--swift | --base | --base-q4 | --uncensored] [gufo options]
 
 Sets up whatever is missing, starts gufo, waits for /ready and runs a haiku smoke test.
 Re-running is safe: finished artifacts and a running server for the selected model and context are reused.
@@ -45,6 +52,9 @@ Flags (consumed by start.sh):
                  ~42.5 GB model), served as Qwen4-35B-A3B
   --base-q4      the original Qwen4-35B-A3B from Unsloth's UD-Q4_K_XL source, -> I4R128 (~36 GB
                  download, ~31.5 GB model), served as Qwen4-35B-A3B
+  --uncensored   OS-Software's Swift-Qwen4-35B-A3B-Uncensored-Heretic from its UD-Q4_K_XL source,
+                 -> I4R128 (~36 GB download, ~31.5 GB model), served as
+                 Swift-Qwen4-35B-A3B-Uncensored-Heretic
   --1M           1048576-token context per session, the model's native limit. This is the default.
   --256k         262144-token context per session
   -h, --help     print this help and exit
@@ -56,7 +66,8 @@ Environment:
   MODEL             a model GGUF of your own. Without a recipe flag it is served as-is, named as the file names
                     itself; with a recipe flag the flag's model is used instead
   DRAFT             the DFlash2 drafter GGUF (default models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf)
-  MMPROJ            the vision projector GGUF (default mmproj-BF16.gguf of the selected recipe)
+  MMPROJ            the vision projector GGUF (default mmproj-BF16.gguf of the selected recipe;
+                    mmproj-Qwen4-35B-A3B-BF16.gguf with --uncensored)
   FORCE_BUILD       1 re-runs build.sh even when the gufo binary exists (default 0)
   PORT              listen port (default 8000)
   BIND              listen address (default 0.0.0.0; the API has no authentication, so only bind 0.0.0.0
@@ -68,6 +79,7 @@ Environment:
   DF_BASE / DF_ROW  DFlash2 verify width (default 0.95 / 0.50)
   HF_REV            pinned Unsloth revision (--base and --base-q4)
   SWIFT_REV         pinned ukisai Swift-Qwen4-35B-A3B-GGUF revision (default and --swift)
+  UNCENSORED_REV    pinned OS-Software Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF revision (--uncensored)
   GUFO_DIR          gufo checkout holding the build.sh result (default ./gufo)
   LLAMA_CPP         llama.cpp checkout used to build llama-quantize for the drafter (default ./llama.cpp)
 
@@ -76,11 +88,12 @@ Environment:
 EOF
     exit 0
 }
-# --swift, --base and --base-q4 select the recipe; strip them and the context flags so they are not
-# forwarded to gufo.
+# --swift, --base, --base-q4 and --uncensored select the recipe; strip them and the context flags so they
+# are not forwarded to gufo.
 SWIFT=0
 BASE=0
 BASE_Q4=0
+UNCENSORED=0
 OLD_Q4=0
 ONE_M=0
 CTX_256K=0
@@ -90,6 +103,7 @@ for arg in "$@"; do
         --swift) SWIFT=1 ;;
         --base) BASE=1 ;;
         --base-q4) BASE_Q4=1 ;;
+        --uncensored) UNCENSORED=1 ;;
         --1M) ONE_M=1 ;;
         --256k) CTX_256K=1 ;;
         -q4 | --q4) OLD_Q4=1 ;;
@@ -122,6 +136,7 @@ SRC_SIZE_GB=60
 OUT_SIZE_GB=42.5
 FREE_WARN_GB=120
 FREE_NEED_GB=105
+MMPROJ_SRC='mmproj-BF16.gguf'
 # The model ID gufo exposes; without --served-model-name it names the model after the GGUF's general.name.
 SERVED_NAME='Swift-Qwen4-35B-A3B'
 # 1 when the selected recipe names the model and therefore the model ID; 0 when MODEL names a file of the
@@ -155,6 +170,23 @@ elif (( BASE_Q4 )); then
     FREE_NEED_GB=70
     MODEL="${DL_DIR}/Qwen4-35B-A3B-UD-Q4_K_XL-I4R128.gguf"
     SERVED_NAME='Qwen4-35B-A3B'
+elif (( UNCENSORED )); then
+    SRC_REPO='OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF'
+    SRC_REV="${UNCENSORED_REV}"
+    DL_DIR="${MODELS}/swift-uncensored"
+    Q8_DIR="${DL_DIR}"
+    Q8_FIRST="${Q8_DIR}/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00001-of-00002.gguf"
+    Q8_LAST="${Q8_DIR}/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-00002-of-00002.gguf"
+    SRC_DIR=''
+    SRC_INCLUDE='Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-*'
+    SRC_LABEL='Swift Heretic UD-Q4_K_XL'
+    SRC_SIZE_GB=36
+    OUT_SIZE_GB=31.5
+    FREE_WARN_GB=80
+    FREE_NEED_GB=70
+    MODEL="${DL_DIR}/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q4_K_XL-I4R128.gguf"
+    SERVED_NAME='Swift-Qwen4-35B-A3B-Uncensored-Heretic'
+    MMPROJ_SRC='mmproj-Qwen4-35B-A3B-BF16.gguf'
 elif (( SWIFT )); then
     MODEL="${SWIFT_MODEL}"
 else
@@ -169,7 +201,7 @@ fi
 DRAFTER_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 DRAFTER_SRC="${MODELS}/Qwen4-35B-A3B-Dflash2"
 DRAFT="${DRAFT:-${MODELS}/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf}"
-MMPROJ="${MMPROJ:-${DL_DIR}/mmproj-BF16.gguf}"
+MMPROJ="${MMPROJ:-${DL_DIR}/${MMPROJ_SRC}}"
 
 GUFO_DIR="${GUFO_DIR:-${HERE}/gufo}"
 GUFO_BIN="${GUFO_DIR}/build/strix-halo/gufo"
@@ -198,6 +230,12 @@ need() {
 
 rel() { printf '%s' "${1#"${HERE}"/}"; }
 
+# Path of a source file inside SRC_REPO; SRC_DIR is empty for repositories that keep files at the root.
+src_member() {
+    if [[ -n "${SRC_DIR}" ]]; then printf '%s/%s' "${SRC_DIR}" "$1"
+    else printf '%s' "$1"; fi
+}
+
 hf_download() {
     uvx --from huggingface_hub hf download "$@"
 }
@@ -209,8 +247,8 @@ if (( OLD_Q4 )); then
     die "-q4 is now --base-q4, the original model from Unsloth's UD-Q4_K_XL source"
 fi
 # Each recipe flag names its own model, so at most one of them can apply.
-if (( SWIFT + BASE + BASE_Q4 > 1 )); then
-    die "use at most one of --swift, --base and --base-q4"
+if (( SWIFT + BASE + BASE_Q4 + UNCENSORED > 1 )); then
+    die "use at most one of --swift, --base, --base-q4 and --uncensored"
 fi
 # --1M and --256k name different contexts, so at most one of them can apply.
 if (( ONE_M && CTX_256K )); then
@@ -281,7 +319,7 @@ else
     if [[ ! -s "${DRAFT}" && ! -s "${Q8_FIRST}" ]]; then
         log "downloading the first ${SRC_LABEL} shard (tokenizer source for the drafter)"
         hf_download "${SRC_REPO}" --revision "${SRC_REV}" \
-            --include "${SRC_DIR}/$(basename "${Q8_FIRST}")" --local-dir "${DL_DIR}"
+            --include "$(src_member "$(basename "${Q8_FIRST}")")" --local-dir "${DL_DIR}"
     fi
 fi
 
@@ -325,9 +363,9 @@ fi
 # ---------------------------------------------------------------- 5. vision
 
 if [[ ! -s "${MMPROJ}" ]]; then
-    log "downloading vision projector mmproj-BF16.gguf (~903 MB) from ${SRC_REPO} into $(rel "${DL_DIR}")"
+    log "downloading vision projector ${MMPROJ_SRC} (~903 MB) from ${SRC_REPO} into $(rel "${DL_DIR}")"
     hf_download "${SRC_REPO}" --revision "${SRC_REV}" \
-        --include 'mmproj-BF16.gguf' --local-dir "${DL_DIR}"
+        --include "${MMPROJ_SRC}" --local-dir "${DL_DIR}"
 fi
 [[ -s "${MMPROJ}" ]] || die "vision projector download failed: ${MMPROJ}"
 log "vision projector present: $(rel "${MMPROJ}")"
