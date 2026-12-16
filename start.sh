@@ -178,7 +178,7 @@ CONVERTER_SRC="${HERE}/tools/gguf_to_i4r128.cpp"
 LLAMA_CPP="${LLAMA_CPP:-${HERE}/llama.cpp}"
 
 PORT="${PORT:-8000}"
-BIND="${BIND:-0.0.0.0}"
+BIND="${BIND:-192.168.1.191}"
 NAME="${NAME:-qwen4-strix-halo}"
 DETACH="${DETACH:-0}"
 STARTUP_TIMEOUT="${STARTUP_TIMEOUT:-900}"
